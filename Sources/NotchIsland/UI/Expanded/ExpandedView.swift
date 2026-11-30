@@ -24,7 +24,6 @@ struct ExpandedView: View {
                 if mounted {
                     switch tab {
                     case .overview: OverviewTab(appeared: appeared)
-                    case .radar: RadarTab(appeared: appeared)
                     case .settings: SettingsTab(appeared: appeared)
                     }
                 }
@@ -130,13 +129,11 @@ struct OverviewTab: View {
     let appeared: Bool
 
     var body: some View {
-        // 776 pt of content: ports get the most room (two-part detail line), commands the least.
+        // 776 pt of content: Claude usage on the left, every session (all projects) on the right.
         HStack(alignment: .top, spacing: 0) {
-            UsageCard().frame(width: 252).modifier(Stagger(index: 0, appeared: appeared))
+            UsageCard().frame(width: 264).modifier(Stagger(index: 0, appeared: appeared))
             ColumnDivider()
-            NowCard().frame(width: 300).modifier(Stagger(index: 1, appeared: appeared))
-            ColumnDivider()
-            CommandsCard().modifier(Stagger(index: 2, appeared: appeared))
+            FeedCard(appeared: appeared)
         }
     }
 }

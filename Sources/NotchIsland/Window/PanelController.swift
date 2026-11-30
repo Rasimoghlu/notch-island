@@ -81,7 +81,8 @@ final class PanelController {
         model.$island
             .sink { [weak self] _ in DispatchQueue.main.async { MainActor.assumeIsolated { self?.evaluateMouse() } } }
             .store(in: &cancellables)
-        model.$bubbleCommand
+        // The Overview grows with the session list; keep the hit area in step.
+        model.$live
             .sink { [weak self] _ in DispatchQueue.main.async { MainActor.assumeIsolated { self?.evaluateMouse() } } }
             .store(in: &cancellables)
     }
@@ -108,11 +109,6 @@ final class PanelController {
             r.size.height += 6
         }
         r.size.height += 2 // include the very top pixel row
-        if model.bubbleCommand != nil, model.island.phase == .idle || model.island.phase == .compact {
-            let size = IslandLayout.bubbleSize(model.geometry)
-            let cx = centerX + IslandLayout.bubbleOffset(spec, model.geometry)
-            r = r.union(NSRect(x: cx - size / 2 - 6, y: screenTop - size - 4, width: size + 12, height: size + 6))
-        }
         return r
     }
 

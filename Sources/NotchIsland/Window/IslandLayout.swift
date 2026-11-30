@@ -16,12 +16,11 @@ enum IslandLayout {
         var topRadius: CGFloat = 6
     }
 
-    /// `extra`: room the Overview needs for the ports strip (0 when nothing is listening).
+    /// `extra`: room the Overview needs for a long session list (0 for a few sessions).
     static func expandedHeight(_ tab: IslandTab, notch: CGFloat, extra: CGFloat = 0) -> CGFloat {
         switch tab {
         case .overview: return notch + 306 + extra
         case .settings: return notch + 306
-        case .radar: return notch + 374
         }
     }
 
@@ -31,31 +30,41 @@ enum IslandLayout {
 
     static let compactDrop: CGFloat = 6
 
-    /// Extra Overview height so the ports strip under "Now" is visible without scrolling.
-    /// Estimated from the chip count, plus a label per Docker group.
-    static func portsExtra(_ ports: [PortEntry]) -> CGFloat {
-        guard !ports.isEmpty else { return 0 }
-        let local = ports.filter { $0.container == nil }.count
-        let groups = Dictionary(grouping: ports.filter { $0.container != nil }) { $0.composeGroup ?? "docker" }
-        // Local chips carry a project name (≈2 per row); Docker chips a short service name (≈3).
-        var rows = Int((Double(local) / 2).rounded(.up))
-        for g in groups.values { rows += Int((Double(g.count) / 3).rounded(.up)) }
-        let height = 30 + CGFloat(rows) * 27 + CGFloat(groups.count) * 22
-        return min(height, 170)
+    // Attention feed rows. Fixed heights, so the island can size itself before drawing.
+    static let feedRowTall: CGFloat = 54
+    static let feedRowShort: CGFloat = 36
+    static let feedWorkingRow: CGFloat = 32
+    static let feedSectionTitle: CGFloat = 22
+
+    /// Extra Overview height beyond the base, so the feed fits; past the cap it scrolls.
+    static func feedExtra(attention: [Bool], working: Int) -> CGFloat {
+        var h: CGFloat = 0
+        if !attention.isEmpty {
+            h += feedSectionTitle + attention.reduce(0) { $0 + ($1 ? feedRowTall : feedRowShort) } + CGFloat(attention.count - 1) * 6
+        }
+        if working > 0 {
+            if !attention.isEmpty { h += 12 }
+            h += feedSectionTitle + CGFloat(working) * feedWorkingRow + CGFloat(working - 1) * 4
+        }
+        // Base content height minus tab padding (10 + 20) and card padding (12).
+        let available: CGFloat = 306 - 42
+        return min(max(0, h - available), 190)
     }
 
-    // Split-off bubble (a second mini island beside the main one).
-    static let bubbleGap: CGFloat = 5
-    static let bubbleEar: CGFloat = 5
+    /// Extra Overview height for the per-model rows under "Weekly" in the usage column.
+    static func usageExtra(modelLimits: Int) -> CGFloat {
+        CGFloat(min(modelLimits, 4)) * 24 + 30
+    }
 
-    /// Same height as the working island, so the pair reads as one split shape.
-    static func bubbleSize(_ g: IslandGeometry) -> CGFloat { g.notch.height + compactDrop }
+    // AskUserQuestion card. Heights match `QuestionContent`; the tallest question sets the size
+    // so the island does not jump between steps.
+    static let questionWidth: CGFloat = 580
+    static let questionOptionHeight: CGFloat = 44
 
-    /// Horizontal offset of the bubble's centre from the island's centre.
-    static func bubbleOffset(_ spec: Spec, _ g: IslandGeometry) -> CGFloat {
-        let islandHalf = spec.size.width / 2 + spec.topRadius
-        let bubbleWidth = bubbleSize(g) + 2 * bubbleEar
-        return islandHalf + bubbleGap + bubbleWidth / 2
+    static func questionHeight(_ qs: [ClaudeQuestion]) -> CGFloat {
+        let options = CGFloat(max(1, qs.map(\.options.count).max() ?? 1))
+        let list = options * questionOptionHeight + (options - 1) * 6
+        return 6 + 24 + 12 + 40 + 12 + list + 12 + 32 + 18
     }
 
     static func compactWidth(_ g: IslandGeometry) -> CGFloat { g.notch.width + 2 * compactWing }
@@ -71,6 +80,9 @@ enum IslandLayout {
         case .expanded:
             return Spec(size: CGSize(width: expandedWidth, height: expandedHeight(s.tab, notch: n.height, extra: extra)), bottomRadius: 32, topRadius: 12)
         case .alert:
+            if let qs = s.needsYou?.questions, !qs.isEmpty {
+                return Spec(size: CGSize(width: questionWidth, height: n.height + questionHeight(qs)), bottomRadius: 28, topRadius: 10)
+            }
             if s.needsYou != nil {
                 return Spec(size: CGSize(width: 470, height: n.height + 128), bottomRadius: 28, topRadius: 10)
             }

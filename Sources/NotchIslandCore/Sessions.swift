@@ -44,7 +44,7 @@ public struct ClaudeSession: Equatable, Identifiable, Sendable {
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         return files.filter { $0.pathExtension == "json" }
             .compactMap { (try? Data(contentsOf: $0)).flatMap(parse) }
-            .filter { AppLiveness.isAlive($0.pid) }
+            .filter { AppLiveness.isRunning($0.pid) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 }

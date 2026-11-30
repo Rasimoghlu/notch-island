@@ -80,83 +80,11 @@ public final class ClaudeStatuslineProvider: UsageProvider, Sendable {
     }
 }
 
-// MARK: - Codex CLI (session logs)
+// MARK: - File tail
 
-/// Codex CLI records `rate_limits` (primary = 5-hour, secondary = weekly) in its rollout logs
-/// under ~/.codex/sessions/YYYY/MM/DD/*.jsonl. We read the tail of the newest file.
-public final class CodexUsageProvider: UsageProvider, Sendable {
-    public let id = "codex"
-    public let displayName = "Codex"
-    private let root: URL
-
-    public init(root: URL = NIPaths.codexSessions) { self.root = root }
-
-    public var watchedDirectories: [URL] { [] }
-
-    public func load() -> UsageSnapshot? {
-        guard let file = newestLog(), let tail = Self.tail(of: file, bytes: 512 * 1024) else { return nil }
-        let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
-        return Self.parse(tail: tail, fileDate: mtime)
-    }
-
-    public static func parse(tail: String, fileDate: Date) -> UsageSnapshot? {
-        for line in tail.split(separator: "\n").reversed() where line.contains("rate_limits") {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)),
-                  let rl = findKey("rate_limits", in: obj) as? [String: Any] else { continue }
-            let lineDate = (findKey("timestamp", in: obj) as? String).flatMap(Fmt.isoDate) ?? fileDate
-            let primary = window(rl["primary"], at: lineDate)
-            let secondary = window(rl["secondary"], at: lineDate)
-            if primary == nil && secondary == nil { continue }
-            return UsageSnapshot(providerID: "codex", fiveHour: primary, weekly: secondary, updatedAt: lineDate)
-        }
-        return nil
-    }
-
-    static func window(_ any: Any?, at date: Date) -> UsageWindow? {
-        guard let d = any as? [String: Any], let pct = Fmt.double(d["used_percent"]) else { return nil }
-        var reset = Fmt.date(d["resets_at"])
-        if reset == nil, let secs = Fmt.double(d["resets_in_seconds"]) {
-            reset = date.addingTimeInterval(secs)
-        }
-        return UsageWindow(usedPercent: pct, resetsAt: reset)
-    }
-
-    static func findKey(_ key: String, in obj: Any, depth: Int = 0) -> Any? {
-        guard depth < 6 else { return nil }
-        if let d = obj as? [String: Any] {
-            if let v = d[key] { return v }
-            for v in d.values { if let f = findKey(key, in: v, depth: depth + 1) { return f } }
-        } else if let a = obj as? [Any] {
-            for v in a { if let f = findKey(key, in: v, depth: depth + 1) { return f } }
-        }
-        return nil
-    }
-
-    /// Walks YYYY/MM/DD newest-first instead of enumerating every log ever written.
-    private func newestLog() -> URL? {
-        let fm = FileManager.default
-        func children(_ url: URL) -> [URL] {
-            ((try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
-                .filter { !$0.lastPathComponent.hasPrefix(".") }
-                .sorted { $0.lastPathComponent > $1.lastPathComponent }
-        }
-        for year in children(root).prefix(2) {
-            for month in children(year).prefix(2) {
-                for day in children(month).prefix(3) {
-                    let logs = children(day).filter { $0.pathExtension == "jsonl" }
-                    let newest = logs.max {
-                        let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        return a < b
-                    }
-                    if let newest { return newest }
-                }
-            }
-        }
-        return nil
-    }
-
-    public static func tail(of url: URL, bytes: Int) -> String? {
+public enum FileTail {
+    /// The last `bytes` of a file as text (transcripts can be large; only the end matters).
+    public static func read(_ url: URL, bytes: Int) -> String? {
         guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
@@ -235,6 +163,19 @@ public enum Forecast {
         return .hitsLimit(at: at)
     }
 
+    /// Long windows (weekly, per-model weekly): average pace since the window began, which is
+    /// steadier than a short fit for a 7-day window. Needs 6 hours of the window to have passed.
+    public static func longWindow(_ w: UsageWindow, length: TimeInterval, now: Date) -> Result {
+        guard let reset = w.resetsAt, reset > now else { return .unknown }
+        let elapsed = length - reset.timeIntervalSince(now)
+        guard elapsed >= 6 * 3600 else { return .unknown }
+        if w.usedPercent >= 100 { return .hitsLimit(at: now) }
+        let perSecond = w.usedPercent / elapsed
+        guard perSecond > 0 else { return .staysUnder }
+        let at = now.addingTimeInterval((100 - w.usedPercent) / perSecond)
+        return at < reset ? .hitsLimit(at: at) : .staysUnder
+    }
+
     /// Keeps the history small: last 6 hours, and a sample only when the value moved
     /// or five minutes passed.
     public static func append(_ s: UsageSample, to history: inout [UsageSample]) {
@@ -262,9 +203,50 @@ public enum Pace {
     }
 }
 
-// MARK: - Context window per session
+// MARK: - Per-session status (context, model, effort)
 
-/// ~/.notch-island/usage/context/<session-id>.json, written by the status-line command.
+/// What one session's status line last reported.
+public struct SessionStatus: Equatable, Sendable {
+    /// Context window used, percent.
+    public var context: Double?
+    /// "Fable 5.2", "Opus 5.5" — the session's main model.
+    public var model: String?
+    /// "low" … "max"; nil when the model has no effort setting.
+    public var effort: String?
+    public var fast: Bool
+
+    public init(context: Double? = nil, model: String? = nil, effort: String? = nil, fast: Bool = false) {
+        self.context = context
+        self.model = model
+        self.effort = effort
+        self.fast = fast
+    }
+
+    /// Reads the status-line input Claude Code passes on stdin.
+    public static func from(statusLine json: [String: Any]) -> SessionStatus {
+        let model = (json["model"] as? [String: Any])?["display_name"] as? String
+        let effort = (json["effort"] as? [String: Any])?["level"] as? String
+        let context = Fmt.double((json["context_window"] as? [String: Any])?["used_percentage"])
+        return SessionStatus(context: context.map { $0.rounded() }, model: model?.isEmpty == true ? nil : model,
+                             effort: effort?.isEmpty == true ? nil : effort, fast: (json["fast_mode"] as? Bool) ?? false)
+    }
+
+    public var json: [String: Any] {
+        var o: [String: Any] = ["fast": fast]
+        if let context { o["pct"] = context }
+        if let model { o["model"] = model }
+        if let effort { o["effort"] = effort }
+        return o
+    }
+
+    public static func parse(_ o: [String: Any]) -> SessionStatus {
+        SessionStatus(context: Fmt.double(o["pct"]), model: o["model"] as? String,
+                      effort: o["effort"] as? String, fast: (o["fast"] as? Bool) ?? false)
+    }
+}
+
+/// ~/.notch-island/usage/context/<session-id>.json, written by the status-line command:
+/// `{"pct": 62, "model": "Fable 5.2", "effort": "high", "fast": false, "ts": …}`.
 public enum ContextUsage {
     public static var directory: URL { NIPaths.usage.appendingPathComponent("context", isDirectory: true) }
 
@@ -273,19 +255,18 @@ public enum ContextUsage {
         return directory.appendingPathComponent("\(safe).json")
     }
 
-    /// session id → used percent
-    public static func loadAll(maxAge: TimeInterval = 86_400, now: Date = Date()) -> [String: Double] {
+    /// session id → last reported status
+    public static func loadAll(maxAge: TimeInterval = 86_400, now: Date = Date()) -> [String: SessionStatus] {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        var map: [String: Double] = [:]
+        var map: [String: SessionStatus] = [:]
         for f in files where f.pathExtension == "json" {
             guard let data = try? Data(contentsOf: f),
-                  let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let pct = Fmt.double(o["pct"]) else { continue }
+                  let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
             if let ts = Fmt.double(o["ts"]), now.timeIntervalSince1970 - ts > maxAge {
                 try? FileManager.default.removeItem(at: f)
                 continue
             }
-            map[f.deletingPathExtension().lastPathComponent] = pct
+            map[f.deletingPathExtension().lastPathComponent] = SessionStatus.parse(o)
         }
         return map
     }

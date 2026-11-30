@@ -1,9 +1,10 @@
 # Notch Island
 
-A menu-bar agent that turns the MacBook notch into a small developer dashboard for Claude Code:
-usage limits with a pace forecast, what Claude (and its subagents) is doing right now, listening
-ports, long-running shell commands, git status, and alerts when an agent needs you, finished or
-failed. Everything is local: no network calls, no tokens, no telemetry.
+A menu-bar agent that turns the MacBook notch into a small dashboard for Claude Code, and
+nothing else: usage limits with a pace forecast, every running Claude session across all your
+projects (what each one is doing, its subagents, its context use), and alerts when a session
+needs you, finished or failed. No telemetry. The one network call is optional: per-model weekly
+limits (Fable, Opus, …) read from Claude's usage endpoint (see "Per-model limits" below).
 
 ## Quick start
 
@@ -23,7 +24,7 @@ does not block it (see "Sharing" below).
 |---|---|
 | idle | Looks exactly like the hardware notch (a small black pill on Macs without one) |
 | working | Notch widens a little: pulsing amber dot on the left, percent on the right, and the 5-hour usage fills along the island's edge (down the left side, across the bottom, up the right; red above 90%) |
-| expanded | Hover ~90 ms: drops into an 820 pt panel with **Overview / Radar / Settings** |
+| expanded | Hover ~90 ms: drops into an 820 pt panel with **Overview / Settings** |
 | needs you | Opens by itself with an amber glow: **Allow / Deny / Open terminal** |
 | done / failed | Green check or red x with a short bounce; closes after 4 s unless hovered |
 
@@ -34,29 +35,50 @@ does not block it (see "Sharing" below).
   fuse turns red; the card says "18% ahead of pace", "on pace" or "9% under pace". The fuse and
   its marker appear only after the shape has settled, so they never slide along a moving outline.
 - **Context per session.** The status line also passes each session's `context_window.used_percentage`.
-  It is saved to `~/.notch-island/usage/context/<session>.json` and shown on the Radar as a ring and
-  "ctx 62%" (amber from 80%; the tooltip suggests `/compact`).
-- **Who started that server.** Every listening port is traced up the process tree (`ps -axo pid,ppid`).
-  Servers started by a Claude session say "· Claude", and they keep that label after the session
-  ends. Servers whose parent has exited (re-parented to launchd) are flagged **orphan**, so
-  forgotten dev servers are easy to find and kill.
+  It is saved to `~/.notch-island/usage/context/<session>.json` and shown on each feed row as
+  a small ring (amber from 80%; the tooltip suggests `/compact`).
 - **While you were away.** After 2 minutes without keyboard or mouse input (read with
   `CGEventSource`, no permission needed), done / failed / limit alerts are held back. When you
   return, you get one summary row instead: "While you were away · 12 min — Claude finished ·
-  npm run build failed · …". "Needs you" is never held.
+  api failed · …". "Needs you" is never held.
 
-### Now: what Claude is doing
+### Needs attention: every project at once
 
-The middle column of the Overview shows the busy session's current step ("Editing Cards.swift",
-"Build the app", "computer · claude-in-chrome") with the two before it, the subagents it started
-(a spinner and each agent's own current step while it runs, a check when done), and "6 files
-changed · 42 tool calls". Other busy sessions get one line each. No extra hooks: it reads the
-transcript tail, and only while the island is open.
+The right column of the Overview is a feed of **active** Claude Code sessions (working, waiting on
+you, or idle for less than 30 minutes; forgotten tabs and processes stuck "exiting" stay hidden).
+It answers "which tab needs me, and why?" without switching tabs.
 
-Listening ports sit under it as chips: click opens HTTP ports (https for x443), right-click kills
-the process or stops the container after a confirm. Orphans have an amber outline. Docker
-chips are grouped by compose project. The island grows just enough to show them, and keeps its
-normal size when nothing is listening.
+**Needs attention**, most urgent first, two lines each:
+
+| Row | When | Second line |
+|---|---|---|
+| ● needs you / is asking | A permission request, a question, or Claude waiting for input | The command or the question |
+| ⧗ no progress for N min | Working, but nothing written to the transcript for 5+ min and no subagent running (a hung command, a prompt nobody sees) | The step it is on |
+| ✕ last command failed | The turn **ended** on a failing shell command. Failures Claude recovered from mid-turn are normal and not flagged | `npm test · exit 1` |
+| ✓ finished | The turn ended | Claude's own first sentence: "Moved the header into its own component; all 48 tests pass." |
+| ☾ waiting for a prompt | Open, nothing done yet | – |
+
+Every row also shows the session's **model and effort** ("Fable 5.2 · high", a bolt for fast mode;
+xhigh / max in amber, since they spend the limit fastest), from the same status line that
+reports the context. It updates whenever the model or effort changes.
+
+**Working** sessions get one line: current step, running subagents, elapsed time, context ring
+(amber from 80%). Click any row to bring its terminal or IDE to the front.
+
+A todo / plan progress row was considered, but Claude Code in this setup does not call a todo
+tool, so there is no data for it.
+
+### Limits that matter this week
+
+- **Weekly forecast.** Weekly limits fill over days, so the 5-hour pace says little about them.
+  Using the average pace since the week began, the card warns "Weekly full ~Tue 05:00, before its
+  reset Thu 06:30" (also for per-model limits like Fable), or says it lasts until the reset.
+- **Who spent this window.** A stacked bar of the current 5-hour window by project, from the
+  session logs' token counts (cache reads weighted a tenth). It is a share, not an exact percent
+  of the limit; hover for the full list.
+
+No extra hooks: it reads each transcript's tail, only while the island is open, and re-parses a
+quiet session only when its transcript changes.
 
 ### Feels like a Dynamic Island
 
@@ -64,11 +86,8 @@ normal size when nothing is listening.
   by hairlines, and the key number (5-hour %) is set large in SF Pro Rounded. Colour has a job:
   amber = Claude / needs attention, red = a problem, green = success, everything else neutral.
   Buttons stay quiet until hovered (Kill turns red only then).
-- **Split island.** While a shell command runs for more than 3 s, a second mini island springs
-  out of the main one's right edge, showing the terminal's icon inside a spinning amber ring
-  (a Core Animation layer, so ~0 CPU). It merges back when the command ends.
 - **Real app icons.** The terminal or IDE behind a session shows up in "needs you", on result
-  rows (as a small badge) and on the Radar (with a status dot).
+  rows (as a small badge) and on each session row (with a status dot).
 - **Pulse follows the burn rate.** The working dot breathes slowly when you're on pace and faster
   when you're spending ahead of the 5-hour window.
 - **Frosted glass.** The open island is see-through below the notch row (black at ~32% over a
@@ -121,9 +140,8 @@ the 26.x SDKs, install Xcode.
 The app has no Dock icon (`LSUIElement`). Use the menu-bar icon for **Show Island**,
 **Settings…** and **Quit**. Launch at login is a toggle in Settings.
 
-It is **not sandboxed** on purpose: it runs `lsof`, `ps`, `git` and `docker`, reads
-`~/.claude`, and sends `SIGTERM` to processes you choose to kill. Distribute outside
-the App Store.
+It is **not sandboxed** on purpose: it reads `~/.claude` and walks the process tree to find the
+terminal behind each session. Distribute outside the App Store.
 
 ### Sharing
 
@@ -165,11 +183,8 @@ hooks/uninstall.sh                          # remove everything install.sh added
 `~/.notch-island/statusline-chain`, and `notch-hook` runs it and prints its output, so
 your status line looks the same.
 
-**`~/.zshrc`**: it appends one line:
-
-```sh
-[[ -r "$HOME/.notch-island/notch-island.zsh" ]] && source "$HOME/.notch-island/notch-island.zsh"  # notch-island
-```
+**`~/.zshrc`**: the installer still offers a zsh hook for shell commands. The island no
+longer shows shell commands, so you can answer **N** to that prompt.
 
 Restart running Claude Code sessions and open a new terminal tab afterwards.
 
@@ -178,22 +193,32 @@ Restart running Claude Code sessions and open a new terminal tab afterwards.
 | Card | Source | Refresh |
 |---|---|---|
 | Claude 5-hour / weekly % | Claude Code passes `rate_limits` (`used_percentage`, `resets_at`) to status-line commands on stdin. `notch-hook statusline` saves it to `~/.notch-island/usage/claude.json` | File watch (FSEvents), no polling |
+| Per-model weekly (Fable, Opus, …) | `GET https://api.anthropic.com/api/oauth/usage` (what Claude Code's `/usage` reads) with Claude Code's own login from the Keychain item `Claude Code-credentials`. Rows come from `limits[]` entries scoped to a model, plus `seven_day_opus` / `seven_day_sonnet`. Last answer cached in `~/.notch-island/usage/oauth-usage.json` | On launch, then at most every 5 min while the island is open |
 | Forecast | Least-squares fit of the last 45 min of percent samples. With too few samples, it falls back to token throughput from `~/.claude/projects/**/*.jsonl` scaled by percent-per-token | On each new sample; log scan on expand and every 30 s while expanded |
-| Codex 5-hour | `rate_limits` in the newest `~/.codex/sessions/YYYY/MM/DD/*.jsonl` | On expand, then every 30 s while expanded |
-| Working / Radar | `~/.claude/sessions/<pid>.json` (`status`: busy/idle, `cwd`) | File watch |
-| Now | Tail of the busy session's transcript (`~/.claude/projects/*/<session>.jsonl`): tool calls of the current turn in plain words, files changed. Subagents come from `Agent` calls; each one's own transcript (`<session>/subagents/agent-<id>.jsonl`) gives its current step, and it counts as running while that file was written in the last 30 s | On expand, then every 3 s while expanded |
-| Ports (under Now) | `lsof -nP -iTCP -sTCP:LISTEN`, cwd via `lsof -a -p PIDS -d cwd -Fn`, `ps` for the dev-server name, `docker ps` when a Docker socket exists. By default only **project** servers are listed: the process runs from a folder inside home (not home itself, `~/Library` or hidden folders) or on `/Volumes`, plus Docker containers. Apps, system daemons and Claude/Codex's own ports are hidden (toggle in Settings) | 3 s expanded, 60 s collapsed |
-| Commands | zsh `preexec`/`precmd` hook → `~/.notch-island/shell/` and `events/` | File watch |
-| Git | The first git repo among: the busy session's folder, other sessions, shell commands, then the folders behind open ports (dev servers, compose projects). `rev-parse` / `status --porcelain` / `rev-list @{upstream}..HEAD` | 9 s while expanded |
-| Git account | GitHub login from gh's local `~/.config/gh/hosts.yml` (no API call), `user.name` / `user.email` as git resolves them; warns when no email is set | With the git card |
+| Sessions | `~/.claude/sessions/<pid>.json` (`status`: busy/idle, `cwd`) | File watch |
+| Feed rows | Tail of each active session's transcript (`~/.claude/projects/*/<session>.jsonl`): tool calls of the current turn in plain words, files changed, `is_error` results (last shell command failed?), Claude's last text (summary), and the file's last write time (no progress?). Subagents come from `Agent` calls; each one's own transcript gives its current step, and it counts as running while that file was written in the last 30 s | On expand, then every 3 s while expanded |
+| Project share | `usage` + `cwd` of each request in `~/.claude/projects/**/*.jsonl` since the 5-hour window began | On expand, then every 30 s while expanded |
 | Alerts | Claude hooks → `~/.notch-island/events/*.json` | File watch |
 
-### Why no OAuth / usage endpoint
+### Where the limits come from
 
-The status-line `rate_limits` field is official and local, so the app never reads the
-Keychain or calls an unofficial endpoint. The trade-off is that the numbers only update
-while a Claude Code session is open and rendering its status line. When they are old, the
-card says "as of 12 min ago". After `resets_at` passes, a window counts as 0%.
+The 5-hour and weekly numbers come from the status line's `rate_limits` field, which is official
+and local. They only update while a Claude Code session is open and rendering its status line.
+When they are old, the card says "as of 12 min ago". After `resets_at` passes, a window counts as 0%.
+
+### Per-model limits (Fable, Opus, …)
+
+The status line does not carry per-model weekly windows, so these rows come from
+`/api/oauth/usage`, the endpoint Claude Code's `/usage` reads. It is **not a public API**: it can
+change or disappear, and the rows then simply stay hidden.
+
+- The first time, macOS asks whether Notch Island may read `Claude Code-credentials` from the
+  Keychain. Choose **Always Allow**. A rebuilt (ad-hoc signed) app is a new binary to macOS and
+  asks again.
+- The token is sent only to `api.anthropic.com`, kept in memory, and **never refreshed** by the
+  app (a refresh would rotate it under Claude Code). When it has expired, the rows wait until a
+  Claude Code session renews it.
+- Turn it off in Settings → "Per-model limits"; then the app makes no network calls at all.
 
 ### Allow / Deny from the notch
 
@@ -211,13 +236,25 @@ A `Notification` hook can only report; it cannot answer. Allow/Deny therefore us
 
 Deny sends Claude the message "Denied from Notch Island."
 
+### Answering Claude's questions
+
+When Claude asks something (`AskUserQuestion`), the same `PermissionRequest` hook fires. The
+island shows the question with its options as buttons (checkboxes for multi-select), an "Other
+answer…" field, and **In terminal**. Several questions come one at a time. The choice goes back
+as `updatedInput.answers` (question → label, multi-select comma-separated), the same field Claude
+Code's own dialog fills in, so Claude continues as if you had answered in the terminal.
+
+The hook waits `NOTCH_ISLAND_QUESTION_TIMEOUT` seconds (default 27, under the hook's 30 s limit;
+the card counts down). After that, or right away with **In terminal**, Claude Code shows its own
+dialog.
+
 ## Project layout
 
 ```
 Package.swift                 targets: NotchIslandCore, NotchIsland, notch-hook, selftest
 Sources/NotchIslandCore/      pure logic, Foundation only
   IslandMachine.swift         state + reducer (the state machine), away digest
-  Usage.swift                 UsageProvider protocol, Claude/Codex providers, Forecast, Pace, context
+  Usage.swift                 UsageProvider protocol, Claude provider, Forecast, Pace, context
   LimitWatch.swift            80/90/95 % and reset alerts, once per window
   LiveActivity.swift          transcript tail → current step, recent steps, subagents
   ClaudeLogScanner.swift      incremental jsonl token reader
@@ -227,9 +264,9 @@ Sources/NotchIslandCore/      pure logic, Foundation only
 Sources/NotchIsland/          the app (AppKit + SwiftUI)
   App/        entry, AppModel (store + scheduling), Snapshot (dev tool)
   Window/     NotchPanel, PanelController (hit-testing, hover), IslandLayout
-  Services/   Shell, FileWatcher (FSEvents), ProcessControl, Docker, Git, HotKeys, settings
-  UI/         root view + shape morph, compact, alerts, split bubble, Motion (all timings), Theme
-  UI/Expanded Overview (Usage, Now + ports strip, Commands + Git), Radar, Settings
+  Services/   FileWatcher (FSEvents), ProcessControl, HotKeys, settings
+  UI/         root view + shape morph, compact, alerts, Motion (all timings), Theme
+  UI/Expanded Overview (Claude usage, attention feed), Settings
 Sources/notch-hook/           CLI called by Claude hooks and the status line
 Sources/selftest/             assertion tests
 hooks/                        notch-island.zsh, install.sh, uninstall.sh, merge_settings.py
@@ -271,9 +308,8 @@ The status dot moves between the compact notch and the header with `matchedGeome
 
 Measured on this machine: **0.0% CPU** idle and in the compact working state, about 50–60 MB RSS.
 - The working dot's pulse is a Core Animation layer animation (it runs in the render server).
-- The liquid wave, orbit rings and needs-you glow exist only while their view is on screen.
-- Transcripts, git and ports are read only while the island is open (ports also once a minute
-  when closed). The frosted blur is drawn by the WindowServer.
+- The liquid wave and needs-you glow exist only while their view is on screen.
+- Transcripts are read only while the island is open. The frosted blur is drawn by the WindowServer.
 - Reduce Motion or Low Power Mode turns off every loop and the bounce.
 - When collapsed, the panel ignores the mouse, so clicks reach the menu bar. A mouse-moved
   monitor turns hit-testing on only inside the current shape.
@@ -283,9 +319,9 @@ Measured on this machine: **0.0% CPU** idle and in the compact working state, ab
 ```sh
 export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk   # see the SDK note
 swift build                          # debug build of everything
-swift run selftest                   # 101 checks: state machine, parsers, forecast, live activity, ports
-.build/debug/NotchIsland --demo overview          # live panel with sample data (overview|radar|settings|compact|needs|done|limits|idle)
-.build/debug/NotchIsland --snapshot radar out.png # render a state to PNG with this Mac's notch shown in red (--no-notch to hide)
+swift run selftest                   # 126 checks: state machine, parsers, forecast, live activity, ports
+.build/debug/NotchIsland --demo overview          # live panel with sample data (overview|single|settings|compact|needs|done|limits|idle)
+.build/debug/NotchIsland --snapshot overview out.png # render a state to PNG with this Mac's notch shown in red (--no-notch to hide)
 .build/debug/NotchIsland --snapshot-morph compact:expanded frames   # PNG frames during a transition
 NOTCH_ISLAND_DEBUG=1 open -W "build/Notch Island.app"            # logs every state transition to stderr
 ```
@@ -313,14 +349,13 @@ To add a new agent, write these files from its hooks. To add a new usage source,
   (undocumented, fragile, private).
 - The 5-hour / weekly limit is shared with those chats, but the percent only refreshes while a
   Claude Code session renders its status line. If you mostly chat in the desktop app, the number
-  can be behind; the card then says "as of N min ago". Polling Anthropic's unofficial usage
-  endpoint with Claude Code's Keychain login would fix this, and was deliberately left out.
+  can be behind; the card then says "as of N min ago".
 - Subagents launched in the background return at once, so one counts as running while its own
   transcript was written in the last 30 s. An agent thinking for longer can briefly show as done.
 - Apple Silicon only, ad-hoc signed (see Sharing). No auto-update: pull and run
   `scripts/build-app.sh --install` again.
 - On very bright windows the frosted panel's contrast drops a little; tune `Theme.islandOpacity`.
-- Radar "Focus" brings the session's terminal **app** forward, not the specific tab.
+- Clicking a session row brings its terminal **app** forward, not the specific tab.
 - The menu bar must not auto-hide for hover to feel right on Macs without a notch.
 - Over full-screen apps the panel uses `.statusBar + 1` with `fullScreenAuxiliary`. This
   was not checked on screen here, because this terminal has no Screen Recording permission.

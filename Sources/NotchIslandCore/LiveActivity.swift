@@ -39,13 +39,24 @@ public struct LiveActivity: Equatable, Sendable {
     public var filesChanged: Int
     public var toolCalls: Int
     public var agents: [LiveAgent]
+    /// First sentence of Claude's latest text in this turn ("Fixed the race; tests pass.").
+    public var summary: String?
+    /// Shell commands in this turn that exited non-zero.
+    public var failedCommands: Int
+    /// Set when the turn's last shell command failed: "npm test · exit 1". Failures Claude
+    /// recovered from later in the turn are normal and not flagged.
+    public var lastCommandFailure: String?
 
-    public init(turnStart: Date? = nil, steps: [LiveStep] = [], filesChanged: Int = 0, toolCalls: Int = 0, agents: [LiveAgent] = []) {
+    public init(turnStart: Date? = nil, steps: [LiveStep] = [], filesChanged: Int = 0, toolCalls: Int = 0, agents: [LiveAgent] = [],
+                summary: String? = nil, failedCommands: Int = 0, lastCommandFailure: String? = nil) {
         self.turnStart = turnStart
         self.steps = steps
         self.filesChanged = filesChanged
         self.toolCalls = toolCalls
         self.agents = agents
+        self.summary = summary
+        self.failedCommands = failedCommands
+        self.lastCommandFailure = lastCommandFailure
     }
 
     public var current: LiveStep? { steps.last }
@@ -55,14 +66,21 @@ public struct LiveActivity: Equatable, Sendable {
     /// Walks back to the last real user prompt and collects the tool calls of this turn.
     public static func parse(tail: String) -> LiveActivity {
         var results: [String: String] = [:]   // tool_use_id → result text
+        var errors = Set<String>()             // tool_use_ids whose result is an error
         var uses: [(id: String, name: String, input: [String: Any])] = []
         var start: Date?
+        var lastText: String?
 
         for line in tail.split(separator: "\n").reversed() {
             guard let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
             let type = o["type"] as? String
             let content = (o["message"] as? [String: Any])?["content"]
             if type == "assistant", let items = content as? [[String: Any]] {
+                if lastText == nil,
+                   let t = items.last(where: { $0["type"] as? String == "text" })?["text"] as? String,
+                   !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lastText = t
+                }
                 for item in items.reversed() where item["type"] as? String == "tool_use" {
                     guard let id = item["id"] as? String, let name = item["name"] as? String else { continue }
                     uses.append((id, name, (item["input"] as? [String: Any]) ?? [:]))
@@ -70,7 +88,10 @@ public struct LiveActivity: Equatable, Sendable {
             } else if type == "user" {
                 if let items = content as? [[String: Any]], items.contains(where: { $0["type"] as? String == "tool_result" }) {
                     for item in items where item["type"] as? String == "tool_result" {
-                        if let id = item["tool_use_id"] as? String { results[id] = text(of: item["content"]) }
+                        if let id = item["tool_use_id"] as? String {
+                            results[id] = text(of: item["content"])
+                            if (item["is_error"] as? Bool) == true { errors.insert(id) }
+                        }
                     }
                 } else if isPrompt(o, content) {
                     start = (o["timestamp"] as? String).flatMap(Fmt.isoDate)
@@ -94,7 +115,20 @@ public struct LiveActivity: Equatable, Sendable {
             }
             return step(name: use.name, input: use.input, id: use.id, pending: results[use.id] == nil)
         }
-        return LiveActivity(turnStart: start, steps: steps, filesChanged: files.count, toolCalls: uses.count, agents: agents)
+        let shell = uses.filter { $0.name == "Bash" && results[$0.id] != nil }
+        var lastFailure: String?
+        if let last = shell.last, errors.contains(last.id) {
+            let cmd = (last.input["description"] as? String) ?? (last.input["command"] as? String) ?? "command"
+            let code = results[last.id].flatMap { t -> String? in
+                guard let r = t.range(of: #"^Exit code (\d+)"#, options: .regularExpression) else { return nil }
+                return "exit " + t[r].dropFirst("Exit code ".count)
+            }
+            lastFailure = [Fmt.truncate(cmd, 48), code].compactMap { $0 }.joined(separator: " · ")
+        }
+        return LiveActivity(turnStart: start, steps: steps, filesChanged: files.count, toolCalls: uses.count, agents: agents,
+                            summary: lastText.flatMap { Fmt.firstSentence($0) },
+                            failedCommands: shell.filter { errors.contains($0.id) }.count,
+                            lastCommandFailure: lastFailure)
     }
 
     /// The latest tool call in a (sub)agent transcript.

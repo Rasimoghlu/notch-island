@@ -18,6 +18,8 @@ public enum NIPaths {
     public static var pidFile: URL { root.appendingPathComponent("app.pid") }
     public static var claudeUsageFile: URL { usage.appendingPathComponent("claude.json") }
     public static var claudeHistoryFile: URL { usage.appendingPathComponent("claude-history.json") }
+    /// Last answer from Claude's usage endpoint (per-model weekly limits such as Fable).
+    public static var oauthUsageFile: URL { usage.appendingPathComponent("oauth-usage.json") }
     /// An existing status-line command that ours should run and print instead of its own line.
     public static var statuslineChainFile: URL { root.appendingPathComponent("statusline-chain") }
 
@@ -25,7 +27,6 @@ public enum NIPaths {
     public static var claudeSessions: URL { claudeHome.appendingPathComponent("sessions", isDirectory: true) }
     public static var claudeProjects: URL { claudeHome.appendingPathComponent("projects", isDirectory: true) }
     public static var claudeSettings: URL { claudeHome.appendingPathComponent("settings.json") }
-    public static var codexSessions: URL { home.appendingPathComponent(".codex/sessions", isDirectory: true) }
 
     public static func ensureDirectories() {
         let fm = FileManager.default
@@ -61,5 +62,17 @@ public enum AppLiveness {
     public static func isAlive(_ pid: Int32) -> Bool {
         guard pid > 0 else { return false }
         return kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    /// Alive and not on its way out. A Claude process whose terminal was closed can linger for
+    /// days as "exiting" (`ps` state `E`) or a zombie; it still answers `kill(pid, 0)`.
+    public static func isRunning(_ pid: Int32) -> Bool {
+        guard isAlive(pid) else { return false }
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return true }
+        if Int32(info.kp_proc.p_stat) == SZOMB { return false }
+        return info.kp_proc.p_flag & P_WEXIT == 0
     }
 }

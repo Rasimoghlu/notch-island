@@ -8,6 +8,8 @@ public final class ClaudeLogScanner: @unchecked Sendable {
     public struct Entry: Equatable, Sendable {
         public var t: Double
         public var tokens: Double
+        /// Project folder name from the line's `cwd`.
+        public var project: String?
     }
 
     private let root: URL
@@ -46,6 +48,14 @@ public final class ClaudeLogScanner: @unchecked Sendable {
         return entries.reduce(0) { $1.t >= t ? $0 + $1.tokens : $0 }
     }
 
+    /// Weighted tokens per project since `since`, largest first.
+    public func tokensByProject(since: Date) -> [(project: String, tokens: Double)] {
+        let t = since.timeIntervalSince1970
+        var map: [String: Double] = [:]
+        for e in entries where e.t >= t { map[e.project ?? "other", default: 0] += e.tokens }
+        return map.map { ($0.key, $0.value) }.sorted { $0.tokens > $1.tokens }
+    }
+
     private func read(_ url: URL, since: Double) {
         guard let h = try? FileHandle(forReadingFrom: url) else { return }
         defer { try? h.close() }
@@ -80,6 +90,6 @@ public final class ClaudeLogScanner: @unchecked Sendable {
             seen.insert(key)
         }
         let tokens = Self.weightedTokens(usage)
-        return tokens > 0 ? Entry(t: ts, tokens: tokens) : nil
+        return tokens > 0 ? Entry(t: ts, tokens: tokens, project: Fmt.project(obj["cwd"] as? String)) : nil
     }
 }

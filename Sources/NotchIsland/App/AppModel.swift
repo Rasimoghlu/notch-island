@@ -8,15 +8,6 @@ struct IslandGeometry: Equatable {
     var hasNotch: Bool
 }
 
-struct CommandRecord: Identifiable, Equatable {
-    let id: String
-    var command: String
-    var cwd: String?
-    var exitCode: Int
-    var duration: TimeInterval
-    var finishedAt: Date
-}
-
 /// A Claude session's live state for the "Now" card.
 struct LiveSession: Identifiable, Equatable {
     struct Agent: Identifiable, Equatable {
@@ -34,6 +25,27 @@ struct LiveSession: Identifiable, Equatable {
     var busy: Bool
     var activity: LiveActivity
     var agents: [Agent]
+    /// Last time the session (or one of its running subagents) wrote to its transcript.
+    var lastWrite: Date = .distantPast
+}
+
+/// One row of the Overview's attention feed.
+struct FeedItem: Identifiable, Equatable {
+    enum Kind: Int { case needsYou, stuck, failed, done, idle }
+    var kind: Kind
+    var agent: AgentInfo
+    var live: LiveSession?
+    /// Second line: the command, question, failure or Claude's own summary.
+    var detail: String?
+
+    var id: String { agent.id }
+}
+
+struct Feed: Equatable {
+    /// Needs you, stuck, finished (with what happened), most urgent first.
+    var attention: [FeedItem] = []
+    /// Working normally: one line each.
+    var working: [AgentInfo] = []
 }
 
 struct AgentInfo: Identifiable, Equatable {
@@ -47,56 +59,63 @@ struct AgentInfo: Identifiable, Equatable {
 }
 
 /// The single store. Owns the island state machine and every data source.
-/// All mutation happens on the main actor; slow work (lsof, git, log scans) runs on `work`.
+/// All mutation happens on the main actor; slow work (transcript and log scans) runs on `work`.
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var island = IslandState()
     @Published var geometry = IslandGeometry(notch: CGSize(width: 185, height: 32), hasNotch: true)
 
     @Published private(set) var claudeUsage: UsageSnapshot?
-    @Published private(set) var codexUsage: UsageSnapshot?
     @Published private(set) var forecast: Forecast.Result = .unknown
     /// Tokens used in the current 5-hour window, from the session logs (fallback display).
     @Published private(set) var windowTokens: Double?
-    @Published private(set) var ports: [PortEntry] = []
-    @Published private(set) var portsLoaded = false
-    @Published private(set) var runningCommands: [RunningCommand] = []
-    @Published private(set) var finishedCommands: [CommandRecord] = []
     @Published private(set) var sessions: [ClaudeSession] = []
     @Published private(set) var lastDone: [String: Date] = [:]
-    @Published private(set) var git: GitStatus?
-    @Published private(set) var gitIdentity: GitIdentity?
-    /// Extra Overview height for the ports strip.
-    var overviewExtra: CGFloat { IslandLayout.portsExtra(ports) }
+    /// Extra Overview height so every session row fits without scrolling (capped).
+    var overviewExtra: CGFloat {
+        let f = feed()
+        return max(IslandLayout.feedExtra(attention: f.attention.map { $0.detail != nil }, working: f.working.count),
+                   IslandLayout.usageExtra(modelLimits: modelLimits.count))
+    }
 
-    /// Busy sessions (or the most recent one), with what they are doing right now.
-    @Published private(set) var live: [LiveSession] = []
+    /// Weighted tokens per project in the current 5-hour window (largest first).
+    @Published private(set) var projectShare: [(project: String, tokens: Double)] = []
+
+    /// Per-model weekly limits (Fable, Opus, …) from Claude's usage endpoint.
+    @Published private(set) var modelLimits: [ModelLimit] = []
+    @Published private(set) var modelLimitsAt: Date?
+    @Published private(set) var modelLimitsIssue: UsageAPI.Failure?
+    private var modelLimitsInFlight = false
+    private var modelLimitsTried: Date?
+    /// Claude Code itself caches this endpoint for 5 minutes; asking more often gains nothing.
+    static let modelLimitsInterval: TimeInterval = 300
+
+    /// Every Claude session (all projects), keyed by session id, with what it is doing.
+    @Published private(set) var live: [String: LiveSession] = [:]
+    /// Transcript mtime → parsed activity, so quiet sessions are not re-parsed every tick.
+    private var liveCache: [String: (mtime: Date, session: LiveSession)] = [:]
     /// session id → transcript file, found once.
     private var transcriptCache: [String: URL] = [:]
     /// Context-window use per Claude session id (from the status line).
-    @Published private(set) var contextBySession: [String: Double] = [:]
+    @Published private(set) var statusBySession: [String: SessionStatus] = [:]
+    var contextBySession: [String: Double] { statusBySession.compactMapValues(\.context) }
     @Published private(set) var loopsEnabled = true
     /// The pointer is resting on the collapsed notch; it swells slightly before opening.
     @Published var hoverIntent = false
-    /// A shell command that has been running for a few seconds: shown as the split-off bubble.
-    @Published private(set) var bubbleCommand: RunningCommand?
     /// 5-hour burn rate in percent per minute (from the forecast).
     @Published private(set) var burnRate: Double?
 
     let settings = AppSettings()
     private(set) var isDemo = false
-    /// Demo only: sessions drawn as "needs you" on the radar without opening an alert.
+    /// Demo only: sessions drawn as "needs you" without opening an alert.
     private var demoWaiting: Set<String> = []
 
     private let claudeProvider = ClaudeStatuslineProvider()
-    private let codexProvider = CodexUsageProvider()
     private let logScanner = ClaudeLogScanner()
     /// 5-hour percent samples (last 6 h), persisted. Drives the forecast and the sparkline.
     @Published private(set) var history: [UsageSample] = []
     private var tokenStats: (window: Double, recent: Double)?
 
-    /// Server pid → name of the Claude session that started it; survives the session.
-    private var portOwners: [Int32: String] = [:]
     /// Alerts held back while the user was away from the Mac.
     private var awayItems: [IslandAlert] = []
     private var awaySince: Date?
@@ -111,7 +130,6 @@ final class AppModel: ObservableObject {
     private var timer: DispatchSourceTimer?
     private var tickInterval: TimeInterval = 0
     private var tickCount = 0
-    private var portsInFlight = false
     private var observers: [NSObjectProtocol] = []
 
     // MARK: - Lifecycle
@@ -122,23 +140,21 @@ final class AppModel: ObservableObject {
         observeSystem()
         loadHistory()
         loadLimitWatch()
+        loadModelLimits()
         HotKeys.shared.onAction = { [weak self] action in self?.hotKey(action) }
         reloadClaudeUsage()
-        reloadCodexUsage()
         refreshSessions()
-        reloadRunning()
         drainEvents(startup: true)
         clearStaleResponses()
         watch()
-        refreshPorts()
         work.async { [logScanner] in logScanner.scan() }
+        refreshModelLimits()
         updateSchedule()
     }
 
     private func watch() {
         let w: [FileWatcher?] = [
             FileWatcher(paths: [NIPaths.events]) { [weak self] in MainActor.assumeIsolated { self?.drainEvents() } },
-            FileWatcher(paths: [NIPaths.shell]) { [weak self] in MainActor.assumeIsolated { self?.reloadRunning() } },
             FileWatcher(paths: claudeProvider.watchedDirectories) { [weak self] in MainActor.assumeIsolated { self?.reloadClaudeUsage() } },
             FileWatcher(paths: [NIPaths.claudeSessions], latency: 0.4) { [weak self] in MainActor.assumeIsolated { self?.refreshSessions() } },
         ]
@@ -206,10 +222,8 @@ final class AppModel: ObservableObject {
     private func phaseChanged(from: IslandPhase, to: IslandPhase) {
         if to == .expanded {
             refreshLive()
-            refreshPorts()
-            refreshGit()
-            reloadCodexUsage()
             scanLogs()
+            refreshModelLimits()
         }
         updateSchedule()
     }
@@ -231,25 +245,22 @@ final class AppModel: ObservableObject {
 
     private func tick() {
         tickCount += 1
-        refreshPorts()
         refreshSessions()
-        reloadRunning()
         let expanded = island.phase == .expanded
-        if expanded { refreshLive() }
-        if !expanded || tickCount % 3 == 0 { refreshGit(onlyIfExpanded: true) }
-        // Codex and the log scan feed only the expanded card (opening it refreshes them at once).
-        if expanded && tickCount % 10 == 0 {
-            reloadCodexUsage()
-            scanLogs()
+        if expanded {
+            refreshLive()
+            refreshModelLimits()
         }
+        // The log scan feeds only the expanded card (opening it refreshes it at once).
+        if expanded && tickCount % 10 == 0 { scanLogs() }
     }
 
     // MARK: - Usage
 
     private func reloadClaudeUsage() {
         guard !isDemo else { return }
-        let ctx = ContextUsage.loadAll()
-        if ctx != contextBySession { contextBySession = ctx }
+        let status = ContextUsage.loadAll()
+        if status != statusBySession { statusBySession = status }
         let snap = claudeProvider.load()
         claudeUsage = snap
         if let snap, let w = snap.fiveHour?.current(now: Date()) {
@@ -365,18 +376,57 @@ final class AppModel: ObservableObject {
     private func hotKey(_ action: HotKeys.Action) {
         guard let alert = island.needsYou, alert.requestId != nil else { return }
         switch action {
-        case .allow: answer(alert, allow: true)
-        case .deny: answer(alert, allow: false)
+        case .allow: if alert.questions == nil { answer(alert, allow: true) }
+        case .deny: if alert.questions == nil { answer(alert, allow: false) }
         case .openTerminal: openTerminal(for: alert)
         }
     }
 
-    private func reloadCodexUsage() {
-        guard !isDemo else { return }
-        let provider = codexProvider
+    // MARK: - Per-model limits (usage endpoint)
+
+    /// At most every 5 minutes, and only when enabled. Runs on launch and while the island is open.
+    func refreshModelLimits(force: Bool = false) {
+        guard !isDemo, settings.modelLimitsEnabled, !modelLimitsInFlight else { return }
+        if !force, let tried = modelLimitsTried, Date().timeIntervalSince(tried) < Self.modelLimitsInterval { return }
+        modelLimitsInFlight = true
+        modelLimitsTried = Date()
         work.async { [weak self] in
-            let snap = provider.load()
-            DispatchQueue.main.async { self?.codexUsage = snap }
+            let result = UsageAPI.fetch()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.modelLimitsInFlight = false
+                switch result {
+                case .success(let (data, limits)):
+                    try? AtomicFile.write(data, to: NIPaths.oauthUsageFile)
+                    self.modelLimits = limits
+                    self.modelLimitsAt = Date()
+                    self.modelLimitsIssue = nil
+                case .failure(let failure):
+                    self.modelLimitsIssue = failure
+                }
+                if Self.debug {
+                    FileHandle.standardError.write(Data("[models] \(self.modelLimits.map { "\($0.name)=\($0.usedPercent)" }) issue=\(String(describing: self.modelLimitsIssue))\n".utf8))
+                }
+            }
+        }
+    }
+
+    /// Last good answer, so the rows show at once after a relaunch.
+    private func loadModelLimits() {
+        let url = NIPaths.oauthUsageFile
+        guard settings.modelLimitsEnabled, let data = try? Data(contentsOf: url),
+              let limits = OAuthUsage.parseModelLimits(data) else { return }
+        modelLimits = limits
+        modelLimitsAt = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? nil
+    }
+
+    func modelLimitsSettingChanged() {
+        if settings.modelLimitsEnabled {
+            refreshModelLimits(force: true)
+        } else {
+            modelLimits = []
+            modelLimitsAt = nil
+            modelLimitsIssue = nil
         }
     }
 
@@ -389,8 +439,10 @@ final class AppModel: ObservableObject {
             let now = Date()
             let windowStart = reset.map { $0.addingTimeInterval(-5 * 3600) } ?? now.addingTimeInterval(-5 * 3600)
             let stats = (window: scanner.tokens(since: windowStart), recent: scanner.tokens(since: now.addingTimeInterval(-30 * 60)))
+            let share = scanner.tokensByProject(since: windowStart)
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.projectShare = share
                 self.tokenStats = stats
                 self.windowTokens = stats.window
                 self.recomputeForecast()
@@ -423,57 +475,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Ports
-
-    func refreshPorts() {
-        guard !isDemo, !portsInFlight else { return }
-        portsInFlight = true
-        let projectsOnly = settings.projectPortsOnly
-        let agentPids = Set(sessions.map(\.pid))
-        let agentSessions = Dictionary(sessions.map { ($0.pid, $0.sessionId) }, uniquingKeysWith: { a, _ in a })
-        let names = Dictionary(sessions.map { ($0.sessionId, $0.project) }, uniquingKeysWith: { a, _ in a })
-        work.async { [weak self] in
-            let scanned = PortScanner.scan(projectsOnly: projectsOnly, excludePids: agentPids, agentSessions: agentSessions)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.portsInFlight = false
-                self.portsLoaded = true
-                let entries = scanned.map { entry -> PortEntry in
-                    var e = entry
-                    if let sid = e.ownerSession, let name = names[sid] { self.portOwners[e.pid] = name }
-                    e.ownerName = self.portOwners[e.pid]
-                    return e
-                }
-                let alive = Set(entries.map(\.pid))
-                self.portOwners = self.portOwners.filter { alive.contains($0.key) }
-                // First scan done: port folders are now known, so the git card can find a repo.
-                if self.gitIdentity == nil { self.refreshGit() }
-                if entries != self.ports {
-                    self.ports = entries
-                    if Self.debug {
-                        let lines = entries.map { "\($0.port) \($0.project) owner=\($0.ownerName ?? "-") orphan=\($0.orphan)" }
-                        FileHandle.standardError.write(Data("[ports] \(lines)\n".utf8))
-                    }
-                }
-            }
-        }
-    }
-
-    func kill(_ entry: PortEntry) {
-        guard !isDemo else { ports.removeAll { $0.id == entry.id }; return }
-        if let container = entry.container {
-            work.async { [weak self] in
-                _ = Docker.stop(container)
-                DispatchQueue.main.async { self?.refreshPorts() }
-            }
-        } else {
-            _ = ProcessControl.terminate(pid: entry.pid)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                MainActor.assumeIsolated { self?.refreshPorts() }
-            }
-        }
-    }
-
     // MARK: - Live activity ("Now" card)
 
     /// A subagent counts as running while its own transcript was written in the last 30 s.
@@ -481,37 +482,34 @@ final class AppModel: ObservableObject {
 
     func refreshLive() {
         guard !isDemo else { return }
-        let busy = sessions.filter(\.isBusy)
-        let chosen = Array((busy.isEmpty ? Array(sessions.prefix(1)) : busy).prefix(3))
+        let chosen = Array(activeSessions.prefix(8))
         let cache = transcriptCache
+        let parsed = liveCache
         work.async { [weak self] in
             var found: [String: URL] = [:]
-            let result = chosen.compactMap { s -> LiveSession? in
-                guard let url = cache[s.sessionId] ?? Self.findTranscript(s.sessionId) else { return nil }
+            var fresh: [String: (mtime: Date, session: LiveSession)] = [:]
+            for s in chosen {
+                guard let url = cache[s.sessionId] ?? Self.findTranscript(s.sessionId) else { continue }
                 found[s.sessionId] = url
-                guard let tail = CodexUsageProvider.tail(of: url, bytes: 768 * 1024) else { return nil }
-                let activity = LiveActivity.parse(tail: tail)
-                let agentDir = url.deletingPathExtension().appendingPathComponent("subagents")
-                let agents = activity.agents.map { a -> LiveSession.Agent in
-                    var running = !a.launched
-                    var step: LiveStep?
-                    if let id = a.agentId {
-                        let file = agentDir.appendingPathComponent("agent-\(id).jsonl")
-                        let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        running = running || Date().timeIntervalSince(mtime) < Self.agentQuietAfter
-                        if running, let t = CodexUsageProvider.tail(of: file, bytes: 96 * 1024) { step = LiveActivity.lastStep(tail: t) }
-                    }
-                    return LiveSession.Agent(id: a.id, description: a.description, type: a.type, running: running, step: step)
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                // A quiet session whose transcript has not changed keeps its last parse.
+                if !s.isBusy, let old = parsed[s.sessionId], old.mtime == mtime, old.session.busy == false {
+                    fresh[s.sessionId] = old
+                    continue
                 }
-                return LiveSession(id: s.sessionId, project: s.project, pid: s.pid, busy: s.isBusy, activity: activity, agents: agents)
+                guard var live = Self.parseLive(s, transcript: url) else { continue }
+                live.lastWrite = max(live.lastWrite, mtime)
+                fresh[s.sessionId] = (mtime, live)
             }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.transcriptCache.merge(found) { _, new in new }
+                self.liveCache = fresh
+                let result = fresh.mapValues(\.session)
                 if result != self.live {
                     self.live = result
                     if Self.debug {
-                        for l in result {
+                        for l in result.values {
                             let agents = l.agents.map { "\($0.description)[\($0.running ? "running" : "done")]" }
                             FileHandle.standardError.write(Data("[live] \(l.project) busy=\(l.busy) now=\(l.activity.current?.title ?? "-") steps=\(l.activity.toolCalls) files=\(l.activity.filesChanged) agents=\(agents)\n".utf8))
                         }
@@ -519,6 +517,27 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    nonisolated private static func parseLive(_ s: ClaudeSession, transcript url: URL) -> LiveSession? {
+        guard let tail = FileTail.read(url, bytes: 768 * 1024) else { return nil }
+        let activity = LiveActivity.parse(tail: tail)
+        let agentDir = url.deletingPathExtension().appendingPathComponent("subagents")
+        var newest = Date.distantPast
+        let agents = activity.agents.map { a -> LiveSession.Agent in
+            var running = s.isBusy && !a.launched
+            var step: LiveStep?
+            if let id = a.agentId {
+                let file = agentDir.appendingPathComponent("agent-\(id).jsonl")
+                let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                running = running || Date().timeIntervalSince(mtime) < agentQuietAfter
+                newest = max(newest, mtime)
+                if running, let t = FileTail.read(file, bytes: 96 * 1024) { step = LiveActivity.lastStep(tail: t) }
+            }
+            return LiveSession.Agent(id: a.id, description: a.description, type: a.type, running: running, step: step)
+        }
+        return LiveSession(id: s.sessionId, project: s.project, pid: s.pid, busy: s.isBusy, activity: activity,
+                           agents: agents, lastWrite: newest)
     }
 
     /// ~/.claude/projects/<any>/<session-id>.jsonl (the folder is named after the start directory).
@@ -530,42 +549,6 @@ final class AppModel: ObservableObject {
             if fm.fileExists(atPath: f.path) { return f }
         }
         return nil
-    }
-
-    // MARK: - Git
-
-    var focusCwd: String? {
-        (sessions.first(where: \.isBusy) ?? sessions.first)?.cwd ?? runningCommands.last?.cwd ?? finishedCommands.first?.cwd
-    }
-
-    /// Folders worth checking for a repo, most relevant first: busy session, other sessions,
-    /// shell commands, then the folders behind open ports (dev servers, compose projects).
-    private var gitCandidates: [String] {
-        var dirs: [String] = []
-        dirs += sessions.filter(\.isBusy).map(\.cwd)
-        dirs += sessions.map(\.cwd)
-        dirs += runningCommands.reversed().compactMap(\.cwd)
-        dirs += finishedCommands.compactMap(\.cwd)
-        dirs += ports.compactMap(\.cwd)
-        return dirs.filter { !$0.isEmpty && $0 != "/" }
-    }
-
-    private func refreshGit(onlyIfExpanded: Bool = false) {
-        guard !isDemo else { return }
-        if onlyIfExpanded && island.phase != .expanded { return }
-        let candidates = gitCandidates
-        work.async { [weak self] in
-            let status = Git.firstRepo(candidates)
-            let identity = Git.identity()
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if self.git != status { self.git = status }
-                if self.gitIdentity != identity { self.gitIdentity = identity }
-                if Self.debug {
-                    FileHandle.standardError.write(Data("[git] repo=\(status?.repo ?? "-") branch=\(status?.branch ?? "-") gh=\(identity.githubUser ?? "-") email=\(status?.userEmail ?? identity.email ?? "-")\n".utf8))
-                }
-            }
-        }
     }
 
     // MARK: - Sessions
@@ -583,12 +566,25 @@ final class AppModel: ObservableObject {
 
     func settingsChanged() {
         send(.busyChanged(settings.showWorking && sessions.contains(where: \.isBusy)))
-        refreshPorts()
+    }
+
+    /// An idle session with nothing new for this long is a forgotten tab: kept out of the list.
+    static let staleAfter: TimeInterval = 30 * 60
+
+    /// Sessions worth showing: working, waiting on you, finished recently, or idle for less
+    /// than 30 minutes. Forgotten tabs and exiting processes stay hidden.
+    var activeSessions: [ClaudeSession] {
+        let now = Date()
+        let waiting = Set(island.alerts.filter { $0.kind == .needsYou }.compactMap(\.sessionId))
+        return sessions.filter { s in
+            s.isBusy || waiting.contains(s.sessionId) || demoWaiting.contains(s.sessionId)
+                || now.timeIntervalSince(max(s.statusSince, lastDone[s.sessionId] ?? .distantPast)) < Self.staleAfter
+        }
     }
 
     var agents: [AgentInfo] {
         let now = Date()
-        return sessions.map { s -> AgentInfo in
+        return activeSessions.map { s -> AgentInfo in
             var state = AgentInfo.State.idle
             var since = s.statusSince
             if let a = island.alerts.first(where: { $0.kind == .needsYou && $0.sessionId == s.sessionId }) {
@@ -607,24 +603,45 @@ final class AppModel: ObservableObject {
         .sorted { ($0.state.rawValue, -$0.since.timeIntervalSince1970) < ($1.state.rawValue, -$1.since.timeIntervalSince1970) }
     }
 
-    // MARK: - Shell commands
+    // MARK: - Attention feed
 
-    private func reloadRunning() {
-        guard !isDemo else { return }
-        let files = (try? FileManager.default.contentsOfDirectory(at: NIPaths.shell, includingPropertiesForKeys: nil)) ?? []
-        var running: [RunningCommand] = []
-        for f in files where f.pathExtension == "json" && !f.lastPathComponent.hasPrefix(".") {
-            guard let data = try? Data(contentsOf: f),
-                  let cmd = try? JSONDecoder().decode(RunningCommand.self, from: data) else { continue }
-            if AppLiveness.isAlive(Int32(cmd.pid)) {
-                running.append(cmd)
-            } else {
-                try? FileManager.default.removeItem(at: f)
+    /// A working session that has written nothing for this long is flagged as possibly stuck.
+    static let stuckAfter: TimeInterval = 5 * 60
+
+    func isStuck(_ live: LiveSession?, now: Date = Date()) -> Bool {
+        guard let live, live.busy, live.lastWrite > .distantPast else { return false }
+        return now.timeIntervalSince(live.lastWrite) >= Self.stuckAfter && !live.agents.contains(where: \.running)
+    }
+
+    func feed(now: Date = Date()) -> Feed {
+        var feed = Feed()
+        for agent in agents {
+            let l = live[agent.id]
+            switch agent.state {
+            case .needsYou:
+                let alert = island.alerts.first { $0.kind == .needsYou && $0.sessionId == agent.id }
+                let detail = alert?.questions?.first?.question ?? needsYouDetail(for: agent.id) ?? alert?.detail
+                feed.attention.append(FeedItem(kind: .needsYou, agent: agent, live: l, detail: detail))
+            case .thinking:
+                if isStuck(l, now: now) {
+                    feed.attention.append(FeedItem(kind: .stuck, agent: agent, live: l, detail: l?.activity.current?.title))
+                } else {
+                    feed.working.append(agent)
+                }
+            case .done, .idle:
+                if let failure = l?.activity.lastCommandFailure {
+                    feed.attention.append(FeedItem(kind: .failed, agent: agent, live: l, detail: failure))
+                } else if let summary = l?.activity.summary {
+                    feed.attention.append(FeedItem(kind: .done, agent: agent, live: l, detail: "\u{201C}\(summary)\u{201D}"))
+                } else {
+                    feed.attention.append(FeedItem(kind: .idle, agent: agent, live: l, detail: nil))
+                }
             }
         }
-        running.sort { $0.started < $1.started }
-        if running != runningCommands { runningCommands = running }
-        updateBubble()
+        feed.attention.sort { a, b in
+            a.kind.rawValue != b.kind.rawValue ? a.kind.rawValue < b.kind.rawValue : a.agent.since > b.agent.since
+        }
+        return feed
     }
 
     // MARK: - Events → alerts
@@ -656,9 +673,17 @@ final class AppModel: ObservableObject {
         switch e.kind {
         case .permission:
             guard age < 60, let rid = e.requestId else { return }
-            send(.alert(IslandAlert(id: e.id, kind: .needsYou, title: e.title ?? "Claude needs permission",
+            let deadline = e.deadline.map { Date(timeIntervalSince1970: $0) }
+            if let deadline, deadline <= Date() { return }
+            var alert = IslandAlert(id: e.id, kind: .needsYou, title: e.title ?? "Claude needs permission",
                                     subtitle: project, detail: e.command ?? e.tool, sessionId: e.sessionId,
-                                    requestId: rid, cwd: e.cwd, createdAt: e.date)))
+                                    requestId: rid, cwd: e.cwd, createdAt: e.date)
+            if let qs = e.questions, !qs.isEmpty {
+                alert.questions = qs
+                alert.detail = nil
+            }
+            alert.deadline = deadline
+            send(.alert(alert))
 
         case .permissionResolved:
             if let rid = e.requestId { send(.requestResolved(rid)) }
@@ -687,23 +712,8 @@ final class AppModel: ObservableObject {
                                 cwd: e.cwd, createdAt: e.date))
 
         case .commandEnd:
-            guard let command = e.command else { return }
-            let duration = Double(e.durationMs ?? 0) / 1000
-            let record = CommandRecord(id: e.id, command: command, cwd: e.cwd, exitCode: e.exitCode ?? 0,
-                                       duration: duration, finishedAt: e.date)
-            finishedCommands.insert(record, at: 0)
-            if finishedCommands.count > 20 { finishedCommands.removeLast(finishedCommands.count - 20) }
-            let threshold = settings.commandAlertSeconds
-            guard age < 120, threshold > 0, duration >= Double(threshold),
-                  !shouldQuiet(pid: e.shellPid.map(Int32.init)) else { return }
-            let ok = record.exitCode == 0
-            var parts = [project]
-            if !ok { parts.append("exit \(record.exitCode)") }
-            parts.append(Fmt.clock(duration))
-            let name = Fmt.truncate(command, 36)
-            present(IslandAlert(id: e.id, kind: ok ? .done : .failed, title: ok ? "\(name) finished" : "\(name) failed",
-                                subtitle: parts.filter { !$0.isEmpty }.joined(separator: " · "),
-                                cwd: e.cwd, pid: e.shellPid.map(Int32.init), createdAt: e.date))
+            // Shell commands are not Claude; the island ignores them.
+            return
 
         case .unknown:
             return
@@ -728,11 +738,42 @@ final class AppModel: ObservableObject {
         send(.requestResolved(rid))
     }
 
+    /// AskUserQuestion: question text → chosen label(s). Claude continues with these answers.
+    func answer(_ alert: IslandAlert, answers: [String: String]) {
+        guard let rid = alert.requestId else { return }
+        if !isDemo, let data = try? JSONEncoder().encode(PermissionResponse(decision: .allow, answers: answers)) {
+            try? AtomicFile.write(data, to: PermissionResponse.url(for: rid))
+        }
+        send(.requestResolved(rid))
+    }
+
+    /// Stop waiting on the island: Claude Code shows its own prompt right away, and the
+    /// terminal comes to the front.
+    func answerInTerminal(_ alert: IslandAlert) {
+        if let rid = alert.requestId {
+            if !isDemo, let data = try? JSONEncoder().encode(PermissionResponse(decision: .terminal)) {
+                try? AtomicFile.write(data, to: PermissionResponse.url(for: rid))
+            }
+            send(.requestResolved(rid))
+        }
+        if let pid = alert.pid ?? sessions.first(where: { $0.sessionId == alert.sessionId })?.pid {
+            ProcessControl.focusTerminal(for: pid)
+        }
+    }
+
     func openTerminal(for alert: IslandAlert) {
+        if alert.questions != nil { answerInTerminal(alert); return }
         if let pid = alert.pid ?? sessions.first(where: { $0.sessionId == alert.sessionId })?.pid {
             ProcessControl.focusTerminal(for: pid)
         }
         if alert.requestId == nil { send(.dismissAlert(alert.id)) }
+    }
+
+    /// The command or message a waiting session is asking about.
+    func needsYouDetail(for sessionId: String) -> String? {
+        if isDemo && demoWaiting.contains(sessionId) { return "rm -rf build/ && npm ci" }
+        let alert = island.alerts.first { $0.kind == .needsYou && $0.sessionId == sessionId }
+        return alert?.detail.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     func focus(_ agent: AgentInfo) {
@@ -772,30 +813,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Split-off bubble for a long-running shell command
-
-    static let bubbleAfter: TimeInterval = 3
-    private var bubbleTimer: DispatchSourceTimer?
-
-    /// While commands run, re-check once a second which one (if any) earns the bubble.
-    private func updateBubble() {
-        let now = Date()
-        let candidate = runningCommands.last { now.timeIntervalSince($0.startDate) >= Self.bubbleAfter }
-        if candidate != bubbleCommand {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.68)) { bubbleCommand = candidate }
-        }
-        if runningCommands.isEmpty {
-            bubbleTimer?.cancel()
-            bubbleTimer = nil
-        } else if bubbleTimer == nil {
-            let t = DispatchSource.makeTimerSource(queue: .main)
-            t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
-            t.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.updateBubble() } }
-            t.resume()
-            bubbleTimer = t
-        }
-    }
-
     // MARK: - Header text
 
     struct HeaderStatus {
@@ -805,23 +822,28 @@ final class AppModel: ObservableObject {
         var pulsing: Bool
     }
 
+    /// One line, Claude only. With several projects it names them instead of saying "N sessions".
     func headerStatus(now: Date) -> HeaderStatus {
-        let busy = sessions.filter(\.isBusy)
+        let active = activeSessions
+        let busy = active.filter(\.isBusy)
+        func names(_ list: [ClaudeSession]) -> String {
+            let unique = list.map(\.project).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+            return unique.count <= 2 ? unique.joined(separator: ", ") : "\(unique[0]), \(unique[1]) +\(unique.count - 2)"
+        }
         if let n = island.needsYou {
-            return HeaderStatus(title: "Claude needs you", detail: n.subtitle, color: Theme.amber, pulsing: true)
+            return HeaderStatus(title: n.questions != nil ? "Claude is asking" : "Claude needs you", detail: n.subtitle, color: Theme.amber, pulsing: true)
         }
         if busy.count == 1, let s = busy.first {
             return HeaderStatus(title: "Claude is working", detail: "\(s.project) · \(Fmt.minutes(now.timeIntervalSince(s.statusSince)))",
                                 color: Theme.amber, pulsing: true)
         }
         if busy.count > 1 {
-            return HeaderStatus(title: "Claude is working", detail: "\(busy.count) sessions", color: Theme.amber, pulsing: true)
+            return HeaderStatus(title: "\(busy.count) working", detail: names(busy), color: Theme.amber, pulsing: true)
         }
-        if let s = sessions.first {
-            let detail = sessions.count == 1 ? s.project : "\(sessions.count) sessions"
-            return HeaderStatus(title: "Claude is idle", detail: detail, color: Theme.idleDot, pulsing: false)
+        if !active.isEmpty {
+            return HeaderStatus(title: "Claude is idle", detail: names(active), color: Theme.idleDot, pulsing: false)
         }
-        return HeaderStatus(title: "All quiet", detail: "", color: Theme.idleDot, pulsing: false)
+        return HeaderStatus(title: "No Claude sessions", detail: "", color: Theme.idleDot, pulsing: false)
     }
 }
 
@@ -833,37 +855,31 @@ extension AppModel {
         let now = Date()
         claudeUsage = UsageSnapshot(providerID: "claude",
                                     fiveHour: UsageWindow(usedPercent: 68, resetsAt: now.addingTimeInterval(102 * 60)),
-                                    weekly: UsageWindow(usedPercent: 41, resetsAt: now.addingTimeInterval(3 * 86400)),
+                                    weekly: UsageWindow(usedPercent: 83, resetsAt: now.addingTimeInterval(2.9 * 86400)),
                                     updatedAt: now)
-        codexUsage = UsageSnapshot(providerID: "codex", fiveHour: UsageWindow(usedPercent: 22, resetsAt: nil),
-                                   weekly: nil, updatedAt: now)
         forecast = .hitsLimit(at: now.addingTimeInterval(96 * 60))
-        portsLoaded = true
-        ports = [
-            PortEntry(port: 3000, pid: 1, command: "node", project: "ade-frontend", detail: "node · vite", container: nil),
-            PortEntry(port: 8000, pid: 2, command: "main", project: "ade-backend", detail: "go run", container: nil),
-            PortEntry(port: 5432, pid: 0, command: "docker", project: "db", detail: "postgres:16", container: "eap-db-1"),
-            PortEntry(port: 8080, pid: 0, command: "docker", project: "proxy", detail: "eap-proxy", container: "eap-proxy-1"),
-            PortEntry(port: 8443, pid: 0, command: "docker", project: "proxy", detail: "eap-proxy", container: "eap-proxy-1"),
-        ]
-        runningCommands = [RunningCommand(pid: 99, command: "npm run build", cwd: "/x/ade-frontend",
-                                          started: now.addingTimeInterval(-134).timeIntervalSince1970)]
-        finishedCommands = [CommandRecord(id: "c1", command: "pytest", cwd: "/x/ade-backend", exitCode: 0,
-                                          duration: 38, finishedAt: now.addingTimeInterval(-60))]
-        git = GitStatus(repo: "ade-backend", branch: "feature/notch-ui", changed: 4, ahead: 2,
-                        userName: "Dev", userEmail: nil)
-        gitIdentity = GitIdentity(githubUser: "octo-dev", name: nil, email: nil)
+        modelLimits = [ModelLimit(name: "Fable", usedPercent: 57, resetsAt: now.addingTimeInterval(3 * 86400)),
+                       ModelLimit(name: "Opus", usedPercent: 23, resetsAt: now.addingTimeInterval(3 * 86400))]
+        modelLimitsAt = now
         sessions = [
             ClaudeSession(pid: 11, sessionId: "a", cwd: "/x/ade-frontend", status: "busy", updatedAt: now, statusSince: now.addingTimeInterval(-60)),
             ClaudeSession(pid: 12, sessionId: "b", cwd: "/x/ade-backend", status: "busy", updatedAt: now, statusSince: now.addingTimeInterval(-180)),
             ClaudeSession(pid: 13, sessionId: "c", cwd: "/x/docs", status: "idle", updatedAt: now, statusSince: now.addingTimeInterval(-120)),
-            ClaudeSession(pid: 14, sessionId: "d", cwd: "/x/infra", status: "idle", updatedAt: now, statusSince: now.addingTimeInterval(-1500)),
+            ClaudeSession(pid: 14, sessionId: "d", cwd: "/x/infra", status: "idle", updatedAt: now, statusSince: now.addingTimeInterval(-540)),
+            ClaudeSession(pid: 15, sessionId: "e", cwd: "/x/web", status: "idle", updatedAt: now, statusSince: now.addingTimeInterval(-240)),
+            ClaudeSession(pid: 16, sessionId: "f", cwd: "/x/payments", status: "busy", updatedAt: now, statusSince: now.addingTimeInterval(-900)),
         ]
-        lastDone = ["c": now.addingTimeInterval(-120)]
-        contextBySession = ["a": 34, "b": 83, "c": 12]
+        projectShare = [("ade-backend", 610_000), ("payments", 250_000), ("ade-frontend", 90_000), ("docs", 50_000)]
+        lastDone = ["c": now.addingTimeInterval(-120), "e": now.addingTimeInterval(-240), "d": now.addingTimeInterval(-540)]
+        statusBySession = ["a": SessionStatus(context: 34, model: "Opus 5.5", effort: "medium"),
+                           "b": SessionStatus(context: 83, model: "Fable 5.2", effort: "high"),
+                           "c": SessionStatus(context: 12, model: "Opus 5.5", effort: "low", fast: true),
+                           "d": SessionStatus(context: 41, model: "Fable 5.2", effort: "xhigh"),
+                           "e": SessionStatus(context: 22, model: "Sonnet 5.5", effort: "medium"),
+                           "f": SessionStatus(context: 67, model: "Fable 5.2", effort: "max")]
         claudeUsage?.fiveHour?.resetsAt = now.addingTimeInterval(150 * 60) // 50% of the window passed, 68% used
         burnRate = 0.62
-        live = [
+        let demoLive = [
             LiveSession(id: "b", project: "ade-backend", pid: 12, busy: true,
                         activity: LiveActivity(turnStart: now.addingTimeInterval(-252), steps: [
                             LiveStep(id: "1", kind: .read, title: "Reading Ports.swift", pending: false),
@@ -875,38 +891,72 @@ extension AppModel {
                             .init(id: "a1", description: "Review the diff", type: "code-reviewer", running: true,
                                   step: LiveStep(id: "s", kind: .read, title: "Reading Usage.swift", pending: true)),
                             .init(id: "a2", description: "Compare notch apps", type: "web-fetch", running: false, step: nil),
-                        ]),
+                        ], lastWrite: now),
             LiveSession(id: "a", project: "ade-frontend", pid: 11, busy: true,
                         activity: LiveActivity(turnStart: now.addingTimeInterval(-60), steps: [
                             LiveStep(id: "5", kind: .run, title: "Run the unit tests", pending: true),
                         ], filesChanged: 0, toolCalls: 3),
+                        agents: [], lastWrite: now.addingTimeInterval(-5)),
+            LiveSession(id: "f", project: "payments", pid: 16, busy: true,
+                        activity: LiveActivity(turnStart: now.addingTimeInterval(-900), steps: [
+                            LiveStep(id: "9", kind: .run, title: "Run the integration tests", pending: true),
+                        ], filesChanged: 3, toolCalls: 18),
+                        agents: [], lastWrite: now.addingTimeInterval(-490)),
+            LiveSession(id: "e", project: "web", pid: 15, busy: false,
+                        activity: LiveActivity(turnStart: now.addingTimeInterval(-600), steps: [
+                            LiveStep(id: "8", kind: .edit, title: "Editing Header.tsx", pending: false),
+                        ], filesChanged: 4, toolCalls: 22,
+                        summary: "Moved the header into its own component; the build and all 48 tests pass."),
+                        agents: []),
+            LiveSession(id: "c", project: "docs", pid: 13, busy: false,
+                        activity: LiveActivity(turnStart: now.addingTimeInterval(-400), steps: [
+                            LiveStep(id: "6", kind: .write, title: "Writing setup.md", pending: false),
+                        ], filesChanged: 2, toolCalls: 9),
+                        agents: []),
+            LiveSession(id: "d", project: "infra", pid: 14, busy: false,
+                        activity: LiveActivity(turnStart: now.addingTimeInterval(-1600), steps: [
+                            LiveStep(id: "7", kind: .run, title: "terraform plan", pending: false),
+                        ], filesChanged: 0, toolCalls: 4, summary: "The plan fails on the new bucket policy.",
+                        failedCommands: 2, lastCommandFailure: "terraform plan · exit 1"),
                         agents: []),
         ]
+        live = Dictionary(uniqueKeysWithValues: demoLive.map { ($0.id, $0) })
         // A plausible 2.5 h of usage for the sparkline: slow start, then a steeper climb.
         if let reset = claudeUsage?.fiveHour?.resetsAt {
             let start = reset.addingTimeInterval(-5 * 3600).timeIntervalSince1970
             let points: [(Double, Double)] = [(0, 0), (20, 6), (45, 12), (70, 19), (95, 31), (110, 44), (125, 55), (140, 63), (150, 68)]
             history = points.map { UsageSample(t: start + $0.0 * 60, pct: $0.1, reset: reset.timeIntervalSince1970) }
         }
-        bubbleCommand = runningCommands.first
-        ports[0].ownerName = "ade-frontend"
-        ports[1].orphan = true
-        for i in 2..<ports.count { ports[i].composeGroup = "employee-access-panel" }
 
         switch name {
         case "idle":
             sessions = []
         case "compact":
             send(.busyChanged(true))
-        case "radar", "settings", "overview":
-            if name != "radar" { sessions.removeFirst() }
+        case "settings", "overview", "single":
+            if name == "single" { sessions = [sessions[1]] }
             send(.busyChanged(true))
             send(.selectTab(IslandTab(rawValue: name) ?? .overview))
             send(.setPinned(true))
-            if name == "radar" { demoWaiting = ["a"] }
+            if name == "overview" { demoWaiting = ["c"] }
         case "needs":
             send(.alert(IslandAlert(id: "p", kind: .needsYou, title: "Claude needs permission", subtitle: "ade-backend",
                                     detail: "docker compose down -v", sessionId: "b", requestId: "r")))
+        case "question":
+            var q = IslandAlert(id: "q", kind: .needsYou, title: "Claude is asking", subtitle: "ade-backend",
+                                sessionId: "b", requestId: "rq")
+            q.questions = [
+                ClaudeQuestion(question: "Which database should the new audit log use?", header: "Storage", options: [
+                    .init(label: "Postgres (Recommended)", description: "Same cluster as the rest of the app; one more table"),
+                    .init(label: "ClickHouse", description: "Fast for large append-only logs; one more service to run"),
+                    .init(label: "SQLite file", description: "Simplest; fine below a few million rows"),
+                ]),
+                ClaudeQuestion(question: "Which events should be logged?", header: "Scope", options: [
+                    .init(label: "Logins"), .init(label: "Permission changes"), .init(label: "Exports"),
+                ], multiSelect: true),
+            ]
+            q.deadline = now.addingTimeInterval(21)
+            send(.alert(q))
         case "limits":
             send(.alert(IslandAlert(id: "w1", kind: .warning, title: "Claude weekly limit at 84%", subtitle: "Resets in 13h 50m")))
             send(.alert(IslandAlert(id: "w2", kind: .failed, title: "Claude 5-hour limit at 95%",

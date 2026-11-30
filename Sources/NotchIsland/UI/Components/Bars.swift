@@ -59,7 +59,7 @@ struct Wave: Shape {
     }
 }
 
-/// Thin 6 pt bar for weekly / Codex.
+/// Thin bar for the weekly limit.
 struct ThinBar: View {
     var fraction: Double?
     var color: Color
@@ -77,22 +77,6 @@ struct ThinBar: View {
             }
         }
         .frame(height: height)
-    }
-}
-
-/// Running command: the bar pulses like the working dot until the command ends.
-struct RunningBar: View {
-    var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Theme.border)
-                Capsule().fill(Theme.amber.opacity(0.75))
-                    .frame(width: geo.size.width * 0.5)
-                    .offset(x: geo.size.width * 0.06)
-                    .pulsing(minOpacity: 0.35, minScale: 1)
-            }
-        }
-        .frame(height: 6)
     }
 }
 

@@ -9,7 +9,10 @@ struct AlertView: View {
         let state = model.island
         VStack(alignment: .leading, spacing: 0) {
             Color.clear.frame(height: model.geometry.notch.height)
-            if let n = state.needsYou {
+            if let n = state.needsYou, let qs = n.questions, !qs.isEmpty {
+                QuestionContent(alert: n, questions: qs)
+                    .id(n.id)
+            } else if let n = state.needsYou {
                 NeedsYouContent(alert: n)
             } else {
                 // One block, centred under the notch; icons stay in a column inside it.

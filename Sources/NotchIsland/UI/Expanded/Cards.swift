@@ -8,7 +8,7 @@ struct UsageCard: View {
 
     var body: some View {
         Card {
-            CardTitle(text: "AI usage")
+            CardTitle(text: "Claude usage")
                 .padding(.bottom, 8)
             TimelineView(.periodic(from: .now, by: 30)) { ctx in
                 content(now: ctx.date)
@@ -22,7 +22,6 @@ struct UsageCard: View {
         let claude = model.claudeUsage
         let five = claude?.fiveHour?.current(now: now)
         let week = claude?.weekly?.current(now: now)
-        let codex = model.codexUsage?.fiveHour?.current(now: now)
         let ghost = Pace.elapsed(resetsAt: five?.resetsAt, window: 5 * 3600, now: now)
 
         VStack(alignment: .leading, spacing: 0) {
@@ -38,7 +37,7 @@ struct UsageCard: View {
                 }
                 Spacer(minLength: 6)
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text("Claude · 5-hour").font(.ui(11.5)).foregroundStyle(Theme.secondary)
+                    Text("5-hour window").font(.ui(11.5)).foregroundStyle(Theme.secondary)
                     Text(five?.resetsAt.map { Fmt.resetsIn($0, now: now).replacingOccurrences(of: "Resets in", with: "resets in") } ?? "no limit data")
                         .font(.ui(11)).foregroundStyle(Theme.muted)
                 }
@@ -76,26 +75,81 @@ struct UsageCard: View {
             Rectangle().fill(Theme.hairline).frame(height: 1).padding(.vertical, 12)
 
             miniRow("Weekly", week, color: Theme.weekly)
-            miniRow("Codex", codex, color: Theme.blue)
-                .padding(.top, 9)
+                .help(week?.resetsAt.map { "All models · " + Fmt.resetsIn($0, now: now) } ?? "All models")
+            // Per-model weekly windows (Fable, Opus, …) from the usage endpoint.
+            ForEach(model.modelLimits.prefix(4)) { limit in
+                let w = limit.current(now: now)
+                miniRow(limit.name, UsageWindow(usedPercent: w.usedPercent, resetsAt: w.resetsAt), color: Theme.amberLight)
+                    .padding(.top, 9)
+                    .help("\(limit.name) weekly limit" + (w.resetsAt.map { " · " + Fmt.resetsIn($0, now: now) } ?? ""))
+            }
+            modelLimitsNote(now: now)
+            weeklyForecast(week, now: now)
+                .padding(.top, 8)
 
             Rectangle().fill(Theme.hairline).frame(height: 1).padding(.vertical, 12)
 
             forecastLine(model.forecast, hasData: five != nil)
-            if let rate = model.burnRate, rate > 0.01 {
-                Text(String(format: "Burning %.1f%%/min · %.0f%%/hour", rate, rate * 60))
-                    .font(.ui(11))
-                    .foregroundStyle(Theme.muted)
-                    .padding(.top, 5)
-                    .padding(.leading, 20)
-            }
+                .help(model.burnRate.map { String(format: "Burning %.1f%%/min · %.0f%%/hour", $0, $0 * 60) } ?? "")
+            ProjectShare(share: model.projectShare)
+                .padding(.top, 10)
             Spacer(minLength: 0)
+        }
+    }
+
+    /// Weekly limits fill over days, so a 5-hour pace says little about them. Uses the average
+    /// pace since the week began: warns when the weekly or a per-model limit runs out before
+    /// it resets; otherwise one quiet line with the reset time.
+    @ViewBuilder
+    private func weeklyForecast(_ week: UsageWindow?, now: Date) -> some View {
+        let windows: [(String, UsageWindow)] = (week.map { [("Weekly", $0)] } ?? [])
+            + model.modelLimits.map { l in let c = l.current(now: now); return (l.name, UsageWindow(usedPercent: c.usedPercent, resetsAt: c.resetsAt)) }
+        let hits: [(String, Date, Date?)] = windows.compactMap { name, w in
+            if case .hitsLimit(let at) = Forecast.longWindow(w, length: 7 * 86400, now: now) { return (name, at, w.resetsAt) }
+            return nil
+        }
+        if let first = hits.min(by: { $0.1 < $1.1 }) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5)).foregroundStyle(Theme.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    (Text("\(first.0) full ~") + Text(Fmt.dayTime(first.1, now: now)).fontWeight(.semibold))
+                        .foregroundColor(Theme.red.opacity(0.95))
+                    if let reset = first.2 {
+                        Text("before its reset \(Fmt.dayTime(reset, now: now))")
+                            .font(.ui(11)).foregroundStyle(Theme.muted)
+                    }
+                }
+            }
+            .font(.ui(11.5))
+            .lineLimit(1)
+            .help(hits.map { "\($0.0): full ~\(Fmt.dayTime($0.1, now: now)) at this week's average pace" }.joined(separator: "\n"))
+        } else if let reset = week?.resetsAt {
+            Text("Weekly lasts until reset · \(Fmt.dayTime(reset, now: now))")
+                .font(.ui(11)).foregroundStyle(Theme.muted).lineLimit(1)
+        }
+    }
+
+    /// One quiet line when the per-model rows are missing or old, saying why.
+    @ViewBuilder
+    private func modelLimitsNote(now: Date) -> some View {
+        if model.settings.modelLimitsEnabled, let issue = model.modelLimitsIssue {
+            let text: String? = switch issue {
+            case .noLogin: model.modelLimits.isEmpty ? "Model limits: allow Keychain access" : nil
+            case .expired: model.modelLimits.isEmpty ? "Model limits: open Claude Code to renew login" : nil
+            case .http, .network, .format: nil
+            }
+            if let text {
+                Text(text).font(.ui(11)).foregroundStyle(Theme.muted).padding(.top, 7).lineLimit(1)
+            } else if let at = model.modelLimitsAt, now.timeIntervalSince(at) > 15 * 60 {
+                Text("Model limits as of \(Fmt.ago(now.timeIntervalSince(at)))")
+                    .font(.ui(11)).foregroundStyle(Theme.muted).padding(.top, 7).lineLimit(1)
+            }
         }
     }
 
     private func miniRow(_ label: String, _ w: UsageWindow?, color: Color) -> some View {
         HStack(spacing: 10) {
-            Text(label).font(.ui(12)).foregroundStyle(Theme.secondary).frame(width: 50, alignment: .leading)
+            Text(label).font(.ui(12)).foregroundStyle(Theme.secondary).lineLimit(1).frame(width: 50, alignment: .leading)
             ThinBar(fraction: w.map { $0.usedPercent / 100 }, color: color, height: 5)
             Text(w.map(percent) ?? "—")
                 .font(.ui(12, .medium))
@@ -143,130 +197,45 @@ struct UsageCard: View {
 
 }
 
-// MARK: - Commands + git
 
-struct CommandsCard: View {
-    @EnvironmentObject private var model: AppModel
+/// Which projects spent this 5-hour window: a stacked bar and the top three by name.
+/// Weighted tokens from the session logs (cache reads count a tenth), so it is a share,
+/// not an exact percent of the limit.
+struct ProjectShare: View {
+    let share: [(project: String, tokens: Double)]
+    private let colors: [Color] = [Theme.amber, Theme.amberLight.opacity(0.55), Theme.secondary, Theme.border]
 
     var body: some View {
-        Card {
-            CardTitle(text: "Commands")
-                .padding(.bottom, 10)
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                commands(now: ctx.date)
-            }
-            Rectangle().fill(Theme.hairline).frame(height: 1)
-                .padding(.vertical, 12)
-            CardTitle(text: model.git.map { "Git · \($0.repo)" } ?? "Git")
-                .lineLimit(1)
-                .padding(.bottom, 10)
-            gitSection
-            Spacer(minLength: 0)
-        }
-    }
-
-    @ViewBuilder
-    private func commands(now: Date) -> some View {
-        // Ignore the very short commands every shell runs; show ones running ≥ 2 s.
-        let running = model.runningCommands.filter { now.timeIntervalSince($0.startDate) >= 2 }.suffix(2)
-        let finished = model.finishedCommands.prefix(max(0, 3 - running.count))
-        if running.isEmpty && finished.isEmpty {
-            Text(model.isDemo ? "" : "Long-running zsh commands show up here")
-                .font(.ui(12))
-                .foregroundStyle(Theme.secondary)
-        } else {
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(Array(running)) { cmd in
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack {
-                            Text(cmd.command).font(.mono(13)).lineLimit(1)
-                            Spacer(minLength: 6)
-                            Text(Fmt.clock(now.timeIntervalSince(cmd.startDate)))
-                                .font(.ui(12)).monospacedDigit().foregroundStyle(Theme.secondary)
+        let total = share.reduce(0) { $0 + $1.tokens }
+        if total > 0 {
+            let top = Array(share.prefix(2))
+            let rest = max(0, total - top.reduce(0) { $0 + $1.tokens })
+            let parts = top.map { ($0.project, $0.tokens) } + (rest > 0 ? [("other", rest)] : [])
+            VStack(alignment: .leading, spacing: 5) {
+                GeometryReader { geo in
+                    HStack(spacing: 1.5) {
+                        ForEach(Array(parts.enumerated()), id: \.offset) { i, p in
+                            Rectangle().fill(colors[min(i, colors.count - 1)])
+                                .frame(width: max(2, (geo.size.width - CGFloat(parts.count - 1) * 1.5) * p.1 / total))
                         }
-                        RunningBar()
                     }
                 }
-                ForEach(Array(finished)) { rec in
-                    HStack(spacing: 6) {
-                        Text(rec.command).font(.mono(13)).lineLimit(1)
-                        Spacer(minLength: 6)
-                        Image(systemName: rec.exitCode == 0 ? "checkmark" : "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                        Text(rec.exitCode == 0 ? Fmt.clock(rec.duration) : "exit \(rec.exitCode)")
-                            .font(.ui(12)).monospacedDigit()
+                .frame(height: 5)
+                .clipShape(Capsule())
+                HStack(spacing: 10) {
+                    ForEach(Array(top.enumerated()), id: \.offset) { i, p in
+                        HStack(spacing: 4) {
+                            Circle().fill(colors[i]).frame(width: 6, height: 6)
+                            Text(p.project).lineLimit(1).truncationMode(.middle)
+                            Text("\(Int((p.tokens / total * 100).rounded()))%").fontWeight(.semibold).fixedSize()
+                        }
                     }
-                    .foregroundStyle(rec.exitCode == 0 ? Theme.green : Theme.red)
                 }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var gitSection: some View {
-        identityRow
-        if let g = model.git {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.secondary)
-                Text(g.branch).font(.mono(13)).lineLimit(1).truncationMode(.middle)
-            }
-            .padding(.top, 12)
-            HStack(spacing: 8) {
-                // Green is for success only; "changed" is just a state.
-                chip(g.changed == 0 ? "clean" : "\(g.changed) changed",
-                     fg: g.changed == 0 ? Theme.secondary : Theme.text, bg: Theme.control)
-                if let ahead = g.ahead, ahead > 0 {
-                    chip("↑\(ahead) to push", fg: Theme.text, bg: Theme.control)
-                } else if g.ahead == nil {
-                    chip("no upstream", fg: Theme.secondary, bg: Theme.control)
-                }
-            }
-            .padding(.top, 8)
-        } else {
-            Text("No git repo in the active projects")
-                .font(.ui(11.5))
-                .foregroundStyle(Theme.muted)
-                .padding(.top, 12)
-        }
-    }
-
-    /// The GitHub account on this Mac and the commit identity git will use.
-    @ViewBuilder
-    private var identityRow: some View {
-        let id = model.gitIdentity
-        let name = model.git?.userName ?? id?.name
-        let email = model.git?.userEmail ?? id?.email
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "person.crop.circle.fill")
-                .font(.system(size: 18))
+                .font(.ui(11))
                 .foregroundStyle(Theme.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                if let gh = id?.githubUser {
-                    (Text("@\(gh)").font(.ui(13, .medium)) + Text("  GitHub").font(.ui(11)).foregroundColor(Theme.muted))
-                        .lineLimit(1)
-                } else {
-                    Text(name ?? "No GitHub login").font(.ui(13, .medium)).lineLimit(1)
-                }
-                if let email {
-                    Text(id?.githubUser != nil && name != nil ? "\(name!) · \(email)" : email)
-                        .font(.ui(11)).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
-                } else {
-                    Text("git user.email not set")
-                        .font(.ui(11)).foregroundStyle(Theme.amber)
-                        .help("Commits need an author. Set it with: git config --global user.email you@example.com")
-                }
             }
+            .help((["This 5-hour window by project (weighted tokens; cache reads count a tenth):"]
+                   + share.prefix(6).map { "\($0.project): \(Int(($0.tokens / total * 100).rounded()))%" }).joined(separator: "\n"))
         }
-    }
-
-    private func chip(_ text: String, fg: Color, bg: Color) -> some View {
-        Text(text)
-            .font(.ui(12))
-            .foregroundStyle(fg)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(bg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }

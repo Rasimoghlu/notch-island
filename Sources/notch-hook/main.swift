@@ -79,23 +79,47 @@ func permissionRequest(_ json: [String: Any], sid: String?, cwd: String?) {
     let requestId = UUID().uuidString.lowercased()
     let tool = (json["tool_name"] as? String) ?? "tool"
     let input = (json["tool_input"] as? [String: Any]) ?? [:]
-    let timeout = Double(ProcessInfo.processInfo.environment["NOTCH_ISLAND_PERMISSION_TIMEOUT"] ?? "") ?? 20
+    let env = ProcessInfo.processInfo.environment
+    // AskUserQuestion: Claude is asking, not asking for permission. The island shows the
+    // questions and their options; the answer goes back as `answers` in the tool input.
+    let questions = tool == "AskUserQuestion" ? ClaudeQuestion.parse(toolInput: input) : []
+    let asking = !questions.isEmpty
+    // Reading questions takes longer than Allow/Deny. Both stay under the hook's 30 s limit.
+    let timeout = asking
+        ? Double(env["NOTCH_ISLAND_QUESTION_TIMEOUT"] ?? "") ?? 27
+        : Double(env["NOTCH_ISLAND_PERMISSION_TIMEOUT"] ?? "") ?? 20
+    let deadline = Date().addingTimeInterval(timeout)
 
-    emit(AgentEvent(source: "claude", kind: .permission, sessionId: sid, cwd: cwd,
-                    title: "Claude needs permission", message: tool, command: describeTool(tool, input),
-                    tool: tool, requestId: requestId))
+    if asking {
+        emit(AgentEvent(source: "claude", kind: .permission, sessionId: sid, cwd: cwd,
+                        title: "Claude is asking", message: questions[0].question, tool: tool,
+                        requestId: requestId, questions: questions, deadline: deadline.timeIntervalSince1970))
+    } else {
+        emit(AgentEvent(source: "claude", kind: .permission, sessionId: sid, cwd: cwd,
+                        title: "Claude needs permission", message: tool, command: describeTool(tool, input),
+                        tool: tool, requestId: requestId, deadline: deadline.timeIntervalSince1970))
+    }
 
     let responseURL = PermissionResponse.url(for: requestId)
-    let deadline = Date().addingTimeInterval(timeout)
     var polls = 0
     while Date() < deadline {
         // A half-written file fails to decode: keep polling and only delete a valid answer.
         if let data = try? Data(contentsOf: responseURL),
            let response = try? JSONDecoder().decode(PermissionResponse.self, from: data) {
             try? FileManager.default.removeItem(at: responseURL)
-            var decision: [String: Any] = ["behavior": response.decision.rawValue]
-            if response.decision == .deny { decision["message"] = "Denied from Notch Island." }
-            printJSON(["hookSpecificOutput": ["hookEventName": "PermissionRequest", "decision": decision]])
+            switch response.decision {
+            case .terminal:
+                break   // print nothing: Claude Code shows its own prompt now
+            case .allow:
+                var decision: [String: Any] = ["behavior": "allow"]
+                if asking, let answers = response.answers, !answers.isEmpty {
+                    decision["updatedInput"] = ClaudeQuestion.answeredInput(input, answers: answers)
+                }
+                printJSON(["hookSpecificOutput": ["hookEventName": "PermissionRequest", "decision": decision]])
+            case .deny:
+                printJSON(["hookSpecificOutput": ["hookEventName": "PermissionRequest",
+                                                  "decision": ["behavior": "deny", "message": "Denied from Notch Island."]]])
+            }
             // Clears the alert even if the answer came from somewhere other than the notch.
             emit(AgentEvent(source: "claude", kind: .permissionResolved, sessionId: sid, cwd: cwd, requestId: requestId))
             return
@@ -119,9 +143,8 @@ func statusline() {
     if let rateLimits {
         saveUsage(rateLimits, model: model)
     }
-    if let sid = json["session_id"] as? String,
-       let pct = Fmt.double((json["context_window"] as? [String: Any])?["used_percentage"]) {
-        saveContext(sessionId: sid, percent: pct)
+    if let sid = json["session_id"] as? String {
+        saveSessionStatus(sessionId: sid, SessionStatus.from(statusLine: json))
     }
 
     if let chain = try? String(contentsOf: NIPaths.statuslineChainFile, encoding: .utf8),
@@ -163,17 +186,21 @@ func saveUsage(_ rateLimits: [String: Any], model: String) {
 }
 
 /// Per-session context-window use, rewritten only when the whole-number percent changes.
-func saveContext(sessionId: String, percent: Double) {
+/// Context, model and effort for this session. Rewritten only when something changed (or
+/// every 10 min, so the app can tell a live session from a stale file).
+func saveSessionStatus(sessionId: String, _ status: SessionStatus) {
     let url = ContextUsage.url(for: sessionId)
     try? FileManager.default.createDirectory(at: ContextUsage.directory, withIntermediateDirectories: true)
-    let rounded = percent.rounded()
+    var merged = status
     if let old = try? Data(contentsOf: url),
-       let o = (try? JSONSerialization.jsonObject(with: old)) as? [String: Any],
-       Fmt.double(o["pct"]) == rounded,
-       let ts = Fmt.double(o["ts"]), Date().timeIntervalSince1970 - ts < 600 {
-        return
+       let o = (try? JSONSerialization.jsonObject(with: old)) as? [String: Any] {
+        let previous = SessionStatus.parse(o)
+        // Early renders carry no context yet; keep the last known value.
+        if merged.context == nil { merged.context = previous.context }
+        if previous == merged, let ts = Fmt.double(o["ts"]), Date().timeIntervalSince1970 - ts < 600 { return }
     }
-    let out: [String: Any] = ["pct": rounded, "ts": Date().timeIntervalSince1970]
+    var out = merged.json
+    out["ts"] = Date().timeIntervalSince1970
     if let data = try? JSONSerialization.data(withJSONObject: out) {
         try? AtomicFile.write(data, to: url)
     }

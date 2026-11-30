@@ -84,8 +84,8 @@ do {
     var s = IslandState()
     IslandMachine.reduce(&s, .setPinned(true))
     check(s.phase == .expanded, "pinned → expanded")
-    IslandMachine.reduce(&s, .selectTab(.radar))
-    check(s.tab == .radar, "tab selection")
+    IslandMachine.reduce(&s, .selectTab(.settings))
+    check(s.tab == .settings, "tab selection")
 }
 
 // MARK: Parsers
@@ -133,11 +133,20 @@ do {
     check(snap?.weekly?.resetsAt != nil, "statusline ISO reset")
     let stale = UsageWindow(usedPercent: 90, resetsAt: Date(timeIntervalSince1970: 10)).current()
     check(stale.usedPercent == 0, "past reset means 0%")
+}
 
-    let codex = #"{"timestamp":"2026-11-25T10:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":22.0,"window_minutes":300,"resets_in_seconds":3600},"secondary":{"used_percent":9.5,"window_minutes":10080}}}}"#
-    let c = CodexUsageProvider.parse(tail: "garbage\n" + codex + "\n", fileDate: Date())
-    check(c?.fiveHour?.usedPercent == 22 && c?.weekly?.usedPercent == 9.5, "codex rate_limits")
-    check(c?.fiveHour?.resetsAt == Fmt.isoDate("2026-11-25T11:00:00Z"), "codex resets_in_seconds")
+// MARK: Per-model limits (usage endpoint)
+do {
+    let body = #"{"five_hour":{"utilization":6,"resets_at":"2026-11-30T12:00:00Z"},"seven_day":{"utilization":82,"resets_at":"2026-12-03T10:00:00Z"},"seven_day_opus":{"utilization":23,"resets_at":"2026-12-03T10:00:00Z"},"seven_day_sonnet":null,"limits":[{"scope":{"model":{"display_name":"Fable"}},"percent":57,"resets_at":"2026-12-03T10:00:00Z"},{"scope":{"org":{}},"percent":5},{"scope":{"model":{"display_name":"Opus"}},"percent":24}]}"#
+    let m = OAuthUsage.parseModelLimits(Data(body.utf8)) ?? []
+    check(m.map(\.name) == ["Fable", "Opus"], "model limits: labelled buckets, deduped, non-model scopes skipped")
+    check(m.first?.usedPercent == 57 && m.first?.resetsAt == Fmt.isoDate("2026-12-03T10:00:00Z"), "model limit percent + reset")
+    check(m.last?.usedPercent == 24, "labelled bucket wins over seven_day_opus")
+    check(OAuthUsage.parseModelLimits(Data("{}".utf8)) == [], "empty answer gives no rows")
+    check(OAuthUsage.parseModelLimits(Data("nope".utf8)) == nil, "garbage is rejected")
+    let creds = ClaudeCredentials.parse(Data(#"{"claudeAiOauth":{"accessToken":"t0k","expiresAt":1700000000000}}"#.utf8))
+    check(creds?.accessToken == "t0k" && creds?.isExpired(now: Date(timeIntervalSince1970: 1800000000)) == true, "keychain credentials parse + expiry")
+    check(ClaudeCredentials.parse(Data("{}".utf8)) == nil, "no oauth block, no credentials")
 }
 
 do {
@@ -337,6 +346,67 @@ do {
     check(url(3000) == "http://localhost:3000", "plain dev server is http")
     check(url(8443) == "https://localhost:8443" && url(443) == "https://localhost:443", "x443 ports open as https")
     check(url(5432) == nil && url(6379) == nil && url(8025) == "http://localhost:8025", "databases have no browser link; mailpit does")
+}
+
+// MARK: AskUserQuestion
+do {
+    let input: [String: Any] = ["questions": [
+        ["question": "Which DB?", "header": "Storage", "multiSelect": false,
+         "options": [["label": "Postgres", "description": "same cluster"], ["label": "SQLite"]]],
+        ["question": "Which events?", "multiSelect": true, "options": [["label": "Logins"], ["label": "Exports"]]],
+        ["question": "", "options": []],
+    ]]
+    let qs = ClaudeQuestion.parse(toolInput: input)
+    check(qs.count == 2 && qs[0].options.count == 2 && qs[0].options[0].description == "same cluster", "questions parsed, empty ones dropped")
+    check(qs[1].multiSelect && !qs[0].multiSelect && qs[0].header == "Storage", "multiSelect + header")
+    let out = ClaudeQuestion.answeredInput(input, answers: ["Which DB?": "Postgres", "Which events?": ClaudeQuestion.join(["Logins", "Exports"])])
+    check((out["answers"] as? [String: String])?["Which events?"] == "Logins, Exports" && out["questions"] != nil, "answers merged into the tool input")
+    let r = try? JSONDecoder().decode(PermissionResponse.self, from: JSONEncoder().encode(PermissionResponse(decision: .terminal)))
+    check(r?.decision == .terminal && r?.answers == nil, "hand-to-terminal response round-trips")
+    let legacy = try? JSONDecoder().decode(PermissionResponse.self, from: Data(#"{"decision":"allow"}"#.utf8))
+    check(legacy?.decision == .allow, "old allow response still decodes")
+    let ev = AgentEvent.decode(try! AgentEvent.encoder.encode(AgentEvent(source: "claude", kind: .permission, requestId: "r", questions: qs, deadline: 5)))
+    check(ev?.questions?.count == 2 && ev?.deadline == 5, "questions travel in the event")
+    check(AppLiveness.isRunning(getpid()) && !AppLiveness.isRunning(999_999), "running check")
+}
+
+// MARK: Attention feed data
+do {
+    let lines = [
+        #"{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"content":"run the tests"}}"#,
+        #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"npm test","description":"Run tests"}}]}}"#,
+        #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","is_error":true,"content":"Exit code 1\nFAIL"}]}}"#,
+        #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b2","name":"Bash","input":{"command":"npm test -- --fix"}}]}}"#,
+        #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b2","content":"ok"}]}}"#,
+        ###"{"type":"assistant","message":{"content":[{"type":"text","text":"## Done\n**Fixed** the flaky `Ports` test. All 48 pass now.\n\nDetails…"}]}}"###,
+    ]
+    let a = LiveActivity.parse(tail: lines.joined(separator: "\n"))
+    check(a.failedCommands == 1 && a.lastCommandFailure == nil, "recovered failure is counted but not flagged")
+    check(a.summary == "Done", "summary takes the first line")
+    let b = LiveActivity.parse(tail: lines.prefix(3).joined(separator: "\n"))
+    check(b.lastCommandFailure == "Run tests · exit 1", "turn ending on a failed command is flagged")
+    check(Fmt.firstSentence("**Fixed** the flaky `Ports` test. All 48 pass now.") == "Fixed the flaky Ports test.", "first sentence, markdown stripped")
+    check(Fmt.firstSentence("- item one\nmore") == "item one", "list marker stripped")
+    check(Fmt.firstSentence("Both are done:\n1. **Fixed** the test\n2. More") == "Both are done: Fixed the test", "a line ending in a colon borrows the next")
+    check(Fmt.firstSentence("3 files changed. Done") == "3 files changed.", "leading number kept when it is not a list marker")
+    let now = Date(timeIntervalSince1970: 1_000_000)
+    let w = UsageWindow(usedPercent: 83, resetsAt: now.addingTimeInterval(2.9 * 86400))
+    if case .hitsLimit(let at) = Forecast.longWindow(w, length: 7 * 86400, now: now) {
+        check(at < w.resetsAt!, "weekly at 83% with 2.9 days left runs out before the reset")
+    } else { check(false, "weekly forecast should hit the limit") }
+    let calm = UsageWindow(usedPercent: 30, resetsAt: now.addingTimeInterval(3 * 86400))
+    check(Forecast.longWindow(calm, length: 7 * 86400, now: now) == .staysUnder, "weekly at 30% lasts")
+    check(Forecast.longWindow(UsageWindow(usedPercent: 5, resetsAt: now.addingTimeInterval(6.9 * 86400)), length: 7 * 86400, now: now) == .unknown, "too early in the week to say")
+}
+
+// MARK: Session status (model, effort)
+do {
+    let json: [String: Any] = ["model": ["id": "claude-fable-5-2", "display_name": "Fable 5.2"], "effort": ["level": "high"],
+                               "fast_mode": true, "context_window": ["used_percentage": 61.6]]
+    let st = SessionStatus.from(statusLine: json)
+    check(st == SessionStatus(context: 62, model: "Fable 5.2", effort: "high", fast: true), "status line → model, effort, fast, context")
+    check(SessionStatus.parse(st.json) == st, "session status round-trips through its file")
+    check(SessionStatus.from(statusLine: ["model": ["display_name": "Haiku 5.5"]]).effort == nil, "no effort block, no effort")
 }
 
 // MARK: Formatting

@@ -40,12 +40,17 @@ public struct AgentEvent: Codable, Equatable, Identifiable, Sendable {
     public var filesChanged: Int?
     public var requestId: String?
     public var shellPid: Int?
+    /// AskUserQuestion: the questions Claude is asking (permission events only).
+    public var questions: [ClaudeQuestion]?
+    /// Epoch seconds when the blocking hook stops waiting and hands over to the terminal.
+    public var deadline: Double?
 
     public init(id: String = AgentEvent.newID(), ts: Double = Date().timeIntervalSince1970,
                 source: String, kind: Kind, sessionId: String? = nil, cwd: String? = nil,
                 title: String? = nil, message: String? = nil, command: String? = nil, tool: String? = nil,
                 exitCode: Int? = nil, durationMs: Int? = nil, filesChanged: Int? = nil,
-                requestId: String? = nil, shellPid: Int? = nil) {
+                requestId: String? = nil, shellPid: Int? = nil, questions: [ClaudeQuestion]? = nil,
+                deadline: Double? = nil) {
         self.v = 1
         self.id = id
         self.ts = ts
@@ -62,6 +67,8 @@ public struct AgentEvent: Codable, Equatable, Identifiable, Sendable {
         self.filesChanged = filesChanged
         self.requestId = requestId
         self.shellPid = shellPid
+        self.questions = questions
+        self.deadline = deadline
     }
 
     public var date: Date { Date(timeIntervalSince1970: ts) }
@@ -120,10 +127,16 @@ public enum EventWriter {
 
 /// The app's answer to a blocking permission request.
 public struct PermissionResponse: Codable, Equatable, Sendable {
-    public enum Decision: String, Codable, Sendable { case allow, deny }
+    /// `terminal`: stop waiting and let Claude Code show its own prompt right away.
+    public enum Decision: String, Codable, Sendable { case allow, deny, terminal }
     public var decision: Decision
+    /// AskUserQuestion answers: question text → chosen label(s).
+    public var answers: [String: String]?
 
-    public init(decision: Decision) { self.decision = decision }
+    public init(decision: Decision, answers: [String: String]? = nil) {
+        self.decision = decision
+        self.answers = answers
+    }
 
     public static func url(for requestId: String) -> URL {
         // requestId comes from our own hook (a UUID); strip anything path-like anyway.

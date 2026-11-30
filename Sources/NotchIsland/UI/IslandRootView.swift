@@ -185,14 +185,6 @@ struct IslandRootView: View {
             }
         }
         .overlay(alignment: .top) {
-            // The split-off bubble lives beside the island, never inside its clip.
-            if let cmd = model.bubbleCommand, collapsed {
-                SplitBubble(command: cmd)
-                    .offset(x: IslandLayout.bubbleOffset(IslandLayout.Spec(size: CGSize(width: w, height: h), bottomRadius: r, topRadius: ear), model.geometry))
-                    .transition(.modifier(active: BubbleEmerge(t: 0), identity: BubbleEmerge(t: 1)))
-            }
-        }
-        .overlay(alignment: .top) {
             if Snapshot.showNotchHole {
                 Rectangle().fill(Color.red.opacity(0.45))
                     .frame(width: model.geometry.notch.width, height: model.geometry.notch.height)
@@ -342,48 +334,6 @@ struct CompactView: View {
             .frame(width: wing)
         }
         .frame(width: IslandLayout.compactWidth(model.geometry), height: model.geometry.notch.height)
-    }
-}
-
-/// A second, smaller island that splits off to the right while a shell command runs:
-/// the terminal's icon inside a spinning amber ring. It merges back when the command ends.
-struct SplitBubble: View {
-    let command: RunningCommand
-    @EnvironmentObject private var model: AppModel
-    @Environment(\.loopsEnabled) private var loops
-
-    var body: some View {
-        let size = IslandLayout.bubbleSize(model.geometry)
-        let ear = IslandLayout.bubbleEar
-        ZStack {
-            NotchShape(bottomRadius: size / 2, topRadius: ear)
-                .fill(Theme.shape)
-            ZStack {
-                SpinnerRing(color: NSColor(Theme.amber), lineWidth: 2, spinning: loops)
-                    .frame(width: size - 12, height: size - 12)
-                if let icon = model.appIcon(forPid: Int32(command.pid)) {
-                    AppIconView(icon: icon, size: size - 22)
-                } else {
-                    Image(systemName: "terminal").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondary)
-                }
-            }
-            .offset(y: -1)
-        }
-        .frame(width: size + 2 * ear, height: size)
-        .help("\(command.command) — running")
-        .allowsHitTesting(false)
-    }
-}
-
-/// Bubble enters from inside the island's right edge, small and transparent, and springs out.
-struct BubbleEmerge: ViewModifier {
-    var t: CGFloat
-
-    func body(content: Content) -> some View {
-        content
-            .scaleEffect(0.35 + 0.65 * t, anchor: .leading)
-            .offset(x: -28 * (1 - t))
-            .opacity(Double(min(1, t * 1.6)))
     }
 }
 

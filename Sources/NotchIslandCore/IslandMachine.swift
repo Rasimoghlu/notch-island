@@ -1,7 +1,7 @@
 import Foundation
 
 public enum IslandTab: String, CaseIterable, Sendable {
-    case overview, radar, settings
+    case overview, settings
     public var title: String { rawValue.capitalized }
 }
 
@@ -29,6 +29,10 @@ public struct IslandAlert: Equatable, Identifiable, Sendable {
     public var expired = false
     /// Auto-close delay for this alert when it should stay longer than the default 4 s.
     public var lingers: TimeInterval?
+    /// AskUserQuestion: answered from the island instead of Allow/Deny.
+    public var questions: [ClaudeQuestion]?
+    /// When the blocking hook gives up and the terminal shows its own prompt.
+    public var deadline: Date?
 
     public init(id: String, kind: AlertKind, title: String, subtitle: String, detail: String? = nil,
                 sessionId: String? = nil, requestId: String? = nil, cwd: String? = nil,

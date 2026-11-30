@@ -38,6 +38,37 @@ public enum Fmt {
         return f.string(from: date)
     }
 
+    /// "14:00" today, "Tue 02:00" on another day (for limits that reset days away).
+    public static func dayTime(_ date: Date, now: Date = Date()) -> String {
+        if Calendar.current.isDate(date, inSameDayAs: now) { return timeOfDay(date) }
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEE jj:mm")
+        return f.string(from: date)
+    }
+
+    /// First sentence of a chat message, without markdown, for a one-line summary.
+    public static func firstSentence(_ text: String, max: Int = 110) -> String? {
+        func clean(_ line: String) -> String {
+            var s = line
+            if let r = s.range(of: #"^\d+[.)]\s+"#, options: .regularExpression) { s.removeSubrange(r) }
+            while let c = s.first, "#*->• ".contains(c), s.count > 1 { s.removeFirst() }
+            return s
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") && !$0.hasPrefix("|") && !$0.allSatisfy { "-=*_#".contains($0) } }
+        guard let firstLine = lines.first else { return nil }
+        var s = clean(firstLine)
+        // "Both are done:" says nothing alone; borrow the line that follows.
+        if s.hasSuffix(":"), lines.count > 1 { s += " " + clean(lines[1]) }
+        s = s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+        if let r = s.range(of: #"[.!?](\s|$)"#, options: .regularExpression) {
+            s = String(s[..<r.upperBound]).trimmingCharacters(in: .whitespaces)
+        }
+        s = s.trimmingCharacters(in: .whitespaces)
+        return s.isEmpty ? nil : truncate(s, max)
+    }
+
     public static func project(_ path: String?) -> String? {
         guard let path, !path.isEmpty, path != "/" else { return nil }
         return URL(fileURLWithPath: path).lastPathComponent
