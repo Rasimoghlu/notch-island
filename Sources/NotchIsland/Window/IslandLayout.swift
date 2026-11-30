@@ -35,6 +35,11 @@ enum IslandLayout {
     static let feedRowShort: CGFloat = 36
     static let feedWorkingRow: CGFloat = 32
     static let feedSectionTitle: CGFloat = 22
+    /// Single-session detail (subagents, recent steps) under the one feed row.
+    static let feedDetailRow: CGFloat = 24
+    static let feedDetailGap: CGFloat = 14
+    /// Feed card content height before any extra (base content minus tab and card padding).
+    static let feedAvailable: CGFloat = 306 - 42
 
     /// Extra Overview height beyond the base, so the feed fits; past the cap it scrolls.
     static func feedExtra(attention: [Bool], working: Int) -> CGFloat {
@@ -47,7 +52,7 @@ enum IslandLayout {
             h += feedSectionTitle + CGFloat(working) * feedWorkingRow + CGFloat(working - 1) * 4
         }
         // Base content height minus tab padding (10 + 20) and card padding (12).
-        let available: CGFloat = 306 - 42
+        let available = feedAvailable
         return min(max(0, h - available), 190)
     }
 

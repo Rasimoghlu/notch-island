@@ -46,6 +46,11 @@ struct Feed: Equatable {
     var attention: [FeedItem] = []
     /// Working normally: one line each.
     var working: [AgentInfo] = []
+
+    /// The only session in the feed, if there is exactly one; its detail fills the spare room.
+    var solo: AgentInfo? {
+        attention.count + working.count == 1 ? (attention.first?.agent ?? working.first) : nil
+    }
 }
 
 struct AgentInfo: Identifiable, Equatable {
@@ -882,6 +887,8 @@ extension AppModel {
         let demoLive = [
             LiveSession(id: "b", project: "ade-backend", pid: 12, busy: true,
                         activity: LiveActivity(turnStart: now.addingTimeInterval(-252), steps: [
+                            LiveStep(id: "1a", kind: .plan, title: "Planning the port scanner refactor", pending: false),
+                            LiveStep(id: "1b", kind: .run, title: "swift build", pending: false),
                             LiveStep(id: "1", kind: .read, title: "Reading Ports.swift", pending: false),
                             LiveStep(id: "2", kind: .search, title: "Searching DockerPorts", pending: false),
                             LiveStep(id: "3", kind: .agent, title: "Agent: Review the diff", pending: false),

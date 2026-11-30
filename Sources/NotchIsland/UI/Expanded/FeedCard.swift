@@ -41,6 +41,10 @@ struct FeedCard: View {
                                     }
                                 }
                             }
+                            if let solo = feed.solo, let live = model.live[solo.id] {
+                                SessionDetail(live: live, room: soloRoom(feed))
+                                    .modifier(Stagger(index: 2, appeared: appeared))
+                            }
                         }
                     }
                 }
@@ -49,10 +53,141 @@ struct FeedCard: View {
     }
 
     private func sectionTitle(_ text: String, count: Int) -> some View {
+        FeedSectionTitle(text: text, count: count)
+    }
+
+    /// Height left under the single row, so the detail fits without scrolling.
+    private func soloRoom(_ feed: Feed) -> CGFloat {
+        let row: CGFloat
+        if let item = feed.attention.first {
+            row = item.detail == nil ? IslandLayout.feedRowShort : IslandLayout.feedRowTall
+        } else {
+            row = IslandLayout.feedWorkingRow
+        }
+        return IslandLayout.feedAvailable + model.overviewExtra - IslandLayout.feedSectionTitle - row
+    }
+}
+
+struct FeedSectionTitle: View {
+    let text: String
+    let count: Int
+
+    var body: some View {
         Text("\(text.uppercased()) · \(count)")
             .font(.ui(11, .semibold)).tracking(0.9)
             .foregroundStyle(Theme.muted)
             .frame(height: IslandLayout.feedSectionTitle, alignment: .top)
+    }
+}
+
+/// With a single session there is room to spare: show its subagents and the turn's latest steps.
+/// Row counts shrink to fit `room`, so the island never grows or scrolls for this.
+struct SessionDetail: View {
+    let live: LiveSession
+    let room: CGFloat
+
+    var body: some View {
+        let (agentCount, stepCount) = counts
+        VStack(alignment: .leading, spacing: 0) {
+            if agentCount > 0 {
+                FeedSectionTitle(text: "Subagents", count: live.agents.count)
+                    .padding(.top, IslandLayout.feedDetailGap)
+                ForEach(orderedAgents.prefix(agentCount)) { SubagentRow(agent: $0) }
+            }
+            if stepCount > 0 {
+                FeedSectionTitle(text: "This turn", count: live.activity.steps.count)
+                    .padding(.top, IslandLayout.feedDetailGap)
+                ForEach(live.activity.steps.suffix(stepCount).reversed()) { StepRow(step: $0) }
+            }
+        }
+    }
+
+    /// Running subagents first, then finished ones, each in launch order.
+    private var orderedAgents: [LiveSession.Agent] {
+        live.agents.filter(\.running) + live.agents.filter { !$0.running }
+    }
+
+    private var counts: (agents: Int, steps: Int) {
+        let row = IslandLayout.feedDetailRow
+        let header = IslandLayout.feedDetailGap + IslandLayout.feedSectionTitle
+        var left = room
+        var agents = 0
+        if !live.agents.isEmpty {
+            // Keep room for at least two steps when there are any.
+            let reserve = live.activity.steps.isEmpty ? 0 : header + 2 * row
+            agents = min(live.agents.count, max(0, Int((left - header - reserve) / row)))
+            if agents > 0 { left -= header + CGFloat(agents) * row }
+        }
+        let steps = live.activity.steps.isEmpty ? 0 : min(live.activity.steps.count, max(0, Int((left - header) / row)))
+        return (agents, steps)
+    }
+}
+
+/// A subagent: running or finished, what it was asked to do, and what it is doing now.
+private struct SubagentRow: View {
+    let agent: LiveSession.Agent
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Group {
+                if agent.running {
+                    StatusDot(color: Theme.amber, pulsing: true, size: 7)
+                } else {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(Theme.green.opacity(0.85))
+                }
+            }
+            .frame(width: 18)
+            Text(agent.description)
+                .font(.ui(12.5, .medium))
+                .foregroundStyle(agent.running ? Theme.text : Theme.secondary)
+                .lineLimit(1)
+                .layoutPriority(1)
+            if let type = agent.type {
+                Text(type)
+                    .font(.ui(10.5, .medium)).foregroundStyle(Theme.muted)
+                    .lineLimit(1).fixedSize()
+                    .padding(.horizontal, 6).frame(height: 16)
+                    .background(Theme.control.opacity(0.6), in: Capsule())
+            }
+            Spacer(minLength: 6)
+            if agent.running, let step = agent.step {
+                HStack(spacing: 5) {
+                    Image(systemName: step.kind.symbol).font(.system(size: 9.5, weight: .semibold))
+                    Text(step.title).lineLimit(1).truncationMode(.middle)
+                }
+                .font(.ui(11.5)).foregroundStyle(Theme.secondary)
+            } else if !agent.running {
+                Text("done").font(.ui(11.5)).foregroundStyle(Theme.muted)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: IslandLayout.feedDetailRow)
+        .help(agent.description)
+    }
+}
+
+/// One tool call of the current turn; the one still running is highlighted.
+private struct StepRow: View {
+    let step: LiveStep
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: step.kind.symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(step.pending ? Theme.amberLight : Theme.muted)
+                .frame(width: 18)
+            Text(step.title)
+                .font(.ui(12))
+                .foregroundStyle(step.pending ? Theme.text : Theme.secondary)
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 6)
+            if step.pending {
+                StatusDot(color: Theme.amber, pulsing: true, size: 6)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: IslandLayout.feedDetailRow)
+        .help(step.title)
     }
 }
 
