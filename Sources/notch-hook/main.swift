@@ -73,8 +73,43 @@ func claudeHook(_ event: String) {
     }
 }
 
+/// Clears the notch's card for one request, at most once (the signal handler and the wait
+/// loop can race).
+final class Resolver: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private let event: AgentEvent
+
+    init(sid: String?, cwd: String?, requestId: String) {
+        event = AgentEvent(source: "claude", kind: .permissionResolved, sessionId: sid, cwd: cwd, requestId: requestId)
+    }
+
+    func resolve() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !done else { return }
+        done = true
+        emit(event)
+    }
+}
+
+/// Claude Code may stop the hook (the session is interrupted or closed): clear the card first.
+func resolveOnSignals(_ resolver: Resolver) -> [DispatchSourceSignal] {
+    [SIGTERM, SIGINT, SIGHUP].map { sig in
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+        source.setEventHandler {
+            resolver.resolve()
+            exit(0)
+        }
+        source.resume()
+        return source
+    }
+}
+
 /// Shows Allow/Deny in the notch and waits for the answer. On timeout (or if the app quits)
-/// it prints nothing, so Claude Code falls back to its normal terminal prompt.
+/// it prints nothing, so Claude Code falls back to its normal terminal prompt. Claude Code
+/// shows that prompt in the terminal at the same time; an answer given there ends the wait.
 func permissionRequest(_ json: [String: Any], sid: String?, cwd: String?) {
     let requestId = UUID().uuidString.lowercased()
     let tool = (json["tool_name"] as? String) ?? "tool"
@@ -100,6 +135,14 @@ func permissionRequest(_ json: [String: Any], sid: String?, cwd: String?) {
                         tool: tool, requestId: requestId, deadline: deadline.timeIntervalSince1970))
     }
 
+    let resolver = Resolver(sid: sid, cwd: cwd, requestId: requestId)
+    let signals = resolveOnSignals(resolver)
+    defer { signals.forEach { $0.cancel() } }
+    let parent = getppid()
+    let watch = (json["transcript_path"] as? String).map {
+        AnswerWatch(transcript: URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath), tool: tool, input: input)
+    }
+
     let responseURL = PermissionResponse.url(for: requestId)
     var polls = 0
     while Date() < deadline {
@@ -120,15 +163,17 @@ func permissionRequest(_ json: [String: Any], sid: String?, cwd: String?) {
                 printJSON(["hookSpecificOutput": ["hookEventName": "PermissionRequest",
                                                   "decision": ["behavior": "deny", "message": "Denied from Notch Island."]]])
             }
-            // Clears the alert even if the answer came from somewhere other than the notch.
-            emit(AgentEvent(source: "claude", kind: .permissionResolved, sessionId: sid, cwd: cwd, requestId: requestId))
+            resolver.resolve()
             return
         }
         usleep(150_000)
         polls += 1
+        // Answered in the terminal, or Claude Code is gone: nobody reads our answer any more.
+        if polls % 2 == 0, watch?.answered() == true { break }
+        if getppid() != parent { break }
         if polls % 20 == 0, AppLiveness.runningPid() == nil { break }
     }
-    emit(AgentEvent(source: "claude", kind: .permissionResolved, sessionId: sid, cwd: cwd, requestId: requestId))
+    resolver.resolve()
 }
 
 // MARK: - Status line

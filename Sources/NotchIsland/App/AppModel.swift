@@ -117,7 +117,7 @@ final class AppModel: ObservableObject {
 
     private let claudeProvider = ClaudeStatuslineProvider()
     private let logScanner = ClaudeLogScanner()
-    /// 5-hour percent samples (last 6 h), persisted. Drives the forecast and the sparkline.
+    /// 5-hour percent samples (last 6 h), persisted. Drives the forecast.
     @Published private(set) var history: [UsageSample] = []
     private var tokenStats: (window: Double, recent: Double)?
 
@@ -689,6 +689,13 @@ final class AppModel: ObservableObject {
             }
             alert.deadline = deadline
             send(.alert(alert))
+            // The hook says when it stops waiting. If it was killed before saying so, the
+            // card must not stay up asking for an answer nobody reads.
+            if let deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + max(1, deadline.timeIntervalSinceNow + 2)) { [weak self] in
+                    MainActor.assumeIsolated { self?.send(.requestResolved(rid)) }
+                }
+            }
 
         case .permissionResolved:
             if let rid = e.requestId { send(.requestResolved(rid)) }
@@ -715,10 +722,6 @@ final class AppModel: ObservableObject {
             present(IslandAlert(id: e.id, kind: .failed, title: e.title ?? "Claude stopped with an error",
                                 subtitle: parts.joined(separator: " · "), sessionId: e.sessionId,
                                 cwd: e.cwd, createdAt: e.date))
-
-        case .commandEnd:
-            // Shell commands are not Claude; the island ignores them.
-            return
 
         case .unknown:
             return
@@ -928,7 +931,7 @@ extension AppModel {
                         agents: []),
         ]
         live = Dictionary(uniqueKeysWithValues: demoLive.map { ($0.id, $0) })
-        // A plausible 2.5 h of usage for the sparkline: slow start, then a steeper climb.
+        // A plausible 2.5 h of usage for the forecast: slow start, then a steeper climb.
         if let reset = claudeUsage?.fiveHour?.resetsAt {
             let start = reset.addingTimeInterval(-5 * 3600).timeIntervalSince1970
             let points: [(Double, Double)] = [(0, 0), (20, 6), (45, 12), (70, 19), (95, 31), (110, 44), (125, 55), (140, 63), (150, 68)]

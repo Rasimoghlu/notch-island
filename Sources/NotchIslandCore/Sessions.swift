@@ -104,35 +104,3 @@ public struct TurnSummary: Equatable, Sendable {
         }
     }
 }
-
-/// Who you are to git and GitHub on this Mac, read from local files only (no network).
-public struct GitIdentity: Equatable, Sendable {
-    public var githubUser: String?
-    public var name: String?
-    public var email: String?
-
-    public init(githubUser: String?, name: String?, email: String?) {
-        self.githubUser = githubUser
-        self.name = name
-        self.email = email
-    }
-
-    /// `user:` under `github.com:` in gh's ~/.config/gh/hosts.yml.
-    public static func githubUser(fromHostsYAML text: String) -> String? {
-        var inGitHub = false
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(raw)
-            if !line.hasPrefix(" ") && !line.hasPrefix("\t") {
-                inGitHub = line.trimmingCharacters(in: .whitespaces).hasPrefix("github.com:")
-                continue
-            }
-            guard inGitHub else { continue }
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("user:") {
-                let v = t.dropFirst(5).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                return v.isEmpty ? nil : v
-            }
-        }
-        return nil
-    }
-}

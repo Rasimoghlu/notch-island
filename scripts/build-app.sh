@@ -50,11 +50,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Clicking a session selects the Terminal or iTerm2 tab that runs it.</string>
 </dict>
 </plist>
 PLIST
 
-# Ad-hoc signature: enough to run locally. Not sandboxed (needs lsof, ~/.claude, kill).
+# Ad-hoc signature: enough to run locally. Not sandboxed (reads ~/.claude, walks the process tree).
 codesign --force --sign - "$APP/Contents/MacOS/notch-hook"
 codesign --force --sign - "$APP"
 echo "Built: $APP"

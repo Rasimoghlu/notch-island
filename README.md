@@ -63,7 +63,7 @@ xhigh / max in amber, since they spend the limit fastest), from the same status 
 reports the context. It updates whenever the model or effort changes.
 
 **Working** sessions get one line: current step, running subagents, elapsed time, context ring
-(amber from 80%). Click any row to bring its terminal or IDE to the front.
+(amber from 80%). Click any row to bring that session forward (its tab or its project window; see the known limits below).
 
 A todo / plan progress row was considered, but Claude Code in this setup does not call a todo
 tool, so there is no data for it.
@@ -90,11 +90,9 @@ quiet session only when its transcript changes.
   rows (as a small badge) and on each session row (with a status dot).
 - **Pulse follows the burn rate.** The working dot breathes slowly when you're on pace and faster
   when you're spending ahead of the 5-hour window.
-- **Frosted glass.** The open island is see-through below the notch row (black at ~32% over a
+- **Frosted glass.** The open island is see-through below the notch row (black at ~20% over a
   behind-window blur), with a hairline of light along its sides and bottom.
 - **Success shine.** When something finishes, a soft diagonal shine sweeps across the island once.
-- **Usage sparkline.** Under the 5-hour bar: this window's usage so far against a dashed even-pace
-  line.
 - **Several sessions at once.** When more than one Claude session is working, the compact notch
   shows their app icons, overlapped, and a count.
 - **Touch.** Clicking the collapsed island opens it straight away, with a small squish. When open
@@ -183,8 +181,9 @@ hooks/uninstall.sh                          # remove everything install.sh added
 `~/.notch-island/statusline-chain`, and `notch-hook` runs it and prints its output, so
 your status line looks the same.
 
-**`~/.zshrc`**: the installer still offers a zsh hook for shell commands. The island no
-longer shows shell commands, so you can answer **N** to that prompt.
+Nothing else is changed. (Older versions also added a zsh hook for shell commands. The island
+ignores those, and `hooks/uninstall.sh` removes that line from `~/.zshrc`; answer **N** for
+`settings.json` there to keep the Claude hooks.)
 
 Restart running Claude Code sessions and open a new terminal tab afterwards.
 
@@ -227,12 +226,14 @@ A `Notification` hook can only report; it cannot answer. Allow/Deny therefore us
 `~/.notch-island/responses/<id>.json`:
 
 - If the app isn't running, the hook returns immediately.
-- If you don't answer within `NOTCH_ISLAND_PERMISSION_TIMEOUT` seconds (default 20), the
-  hook prints nothing and Claude Code shows its normal terminal prompt. The same happens if
-  the app quits while waiting.
-- **Cost:** while the notch waits, the terminal prompt is delayed by up to that timeout.
-  Set the variable lower (or run `hooks/uninstall.sh` and re-add only the other hooks) if
-  that bothers you.
+- Claude Code shows its own prompt in the terminal at the same time. Answer wherever is
+  closer: an answer in the terminal (allow, deny, Esc, or an option of a question) writes a
+  result for that tool call into the transcript, and the hook sees it within ~0.3 s and closes
+  the card. Claude Code does not stop the hook itself, so without that the card stayed up until
+  the timeout.
+- If nobody answers within `NOTCH_ISLAND_PERMISSION_TIMEOUT` seconds (default 20), the hook
+  prints nothing and the terminal prompt stays. The same happens if the app quits while
+  waiting. The app also drops the card 2 s after the timeout, in case the hook was killed.
 
 Deny sends Claude the message "Denied from Notch Island."
 
@@ -258,8 +259,8 @@ Sources/NotchIslandCore/      pure logic, Foundation only
   LimitWatch.swift            80/90/95 % and reset alerts, once per window
   LiveActivity.swift          transcript tail → current step, recent steps, subagents
   ClaudeLogScanner.swift      incremental jsonl token reader
-  Ports.swift                 lsof / ps / docker parsers, Claude ownership, orphans, compose groups
-  Sessions.swift              ~/.claude/sessions, turn summary, git identity
+  AnswerWatch.swift           permission hook: was the request answered in the terminal?
+  Sessions.swift              ~/.claude/sessions, turn summary
   AgentEvent.swift, Paths.swift, Fmt.swift
 Sources/NotchIsland/          the app (AppKit + SwiftUI)
   App/        entry, AppModel (store + scheduling), Snapshot (dev tool)
@@ -269,7 +270,7 @@ Sources/NotchIsland/          the app (AppKit + SwiftUI)
   UI/Expanded Overview (Claude usage, attention feed), Settings
 Sources/notch-hook/           CLI called by Claude hooks and the status line
 Sources/selftest/             assertion tests
-hooks/                        notch-island.zsh, install.sh, uninstall.sh, merge_settings.py
+hooks/                        install.sh, uninstall.sh, merge_settings.py
 ```
 
 ### State machine
@@ -283,7 +284,7 @@ returns effects (the 4 s auto-close timer). The store runs the effects and feeds
 idle/compact ── hover 90 ms ──▶ expanded ── leave + 180 ms ──▶ compact if busy, else idle
 any          ── event ─────────▶ alert (needs-you first, up to 3 result rows)
 done/failed  ── 4 s ───────────▶ back (if hovered: closes when the pointer leaves)
-needs-you    ── Allow/Deny, timeout, the session resumes, or Stop ──▶ back
+needs-you    ── Allow/Deny here or in the terminal, timeout, the session resumes, or Stop ──▶ back
 ```
 
 The black shape is a single `NotchShape`: a body with rounded bottom corners whose top corners
@@ -319,7 +320,7 @@ Measured on this machine: **0.0% CPU** idle and in the compact working state, ab
 ```sh
 export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk   # see the SDK note
 swift build                          # debug build of everything
-swift run selftest                   # 126 checks: state machine, parsers, forecast, live activity, ports
+swift run selftest                   # state machine, parsers, forecast, live activity, permission hook
 .build/debug/NotchIsland --demo overview          # live panel with sample data (overview|single|settings|compact|needs|done|limits|idle)
 .build/debug/NotchIsland --snapshot overview out.png # render a state to PNG with this Mac's notch shown in red (--no-notch to hide)
 .build/debug/NotchIsland --snapshot-morph compact:expanded frames   # PNG frames during a transition
@@ -332,10 +333,10 @@ executable (`selftest`).
 ### Event format (`~/.notch-island/events/*.json`)
 
 ```json
-{"v":1,"id":"1795611527000-ab12cd34","ts":1795611527.35,"source":"claude|shell",
- "kind":"permission|permission_resolved|needs_you|done|failed|command_end",
+{"v":1,"id":"1795611527000-ab12cd34","ts":1795611527.35,"source":"claude",
+ "kind":"permission|permission_resolved|needs_you|done|failed",
  "session_id":"…","cwd":"/path","title":"…","message":"…","command":"…",
- "exit_code":0,"duration_ms":1208,"files_changed":2,"request_id":"…","shell_pid":123}
+ "duration_ms":1208,"files_changed":2,"request_id":"…"}
 ```
 
 To add a new agent, write these files from its hooks. To add a new usage source, implement
@@ -355,7 +356,10 @@ To add a new agent, write these files from its hooks. To add a new usage source,
 - Apple Silicon only, ad-hoc signed (see Sharing). No auto-update: pull and run
   `scripts/build-app.sh --install` again.
 - On very bright windows the frosted panel's contrast drops a little; tune `Theme.islandOpacity`.
-- Clicking a session row brings its terminal **app** forward, not the specific tab.
+- Clicking a session brings it forward: in Terminal and iTerm2 its own tab (macOS asks once
+  for permission to control them), in a JetBrains IDE running it through Air the window of its
+  project. Air has no way to select a session tab inside that window, and Warp, Ghostty and
+  other terminals have no tab scripting, so for those only the app comes forward.
 - The menu bar must not auto-hide for hover to feel right on Macs without a notch.
 - Over full-screen apps the panel uses `.statusBar + 1` with `fullScreenAuxiliary`. This
   was not checked on screen here, because this terminal has no Screen Recording permission.
