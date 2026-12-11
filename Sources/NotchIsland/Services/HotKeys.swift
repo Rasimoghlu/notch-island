@@ -1,7 +1,8 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// Global shortcuts for a pending permission: ⌃⌥Y allow, ⌃⌥N deny, ⌃⌥T open terminal.
+/// Global shortcuts for a pending permission: ⌃⌥Y allow, ⌃⌥A always allow, ⌃⌥N deny,
+/// ⌃⌥T open terminal.
 ///
 /// Uses Carbon's RegisterEventHotKey, which needs no Accessibility permission. The keys are
 /// registered only while a permission alert is on screen, so they never shadow other apps'
@@ -9,13 +10,14 @@ import Carbon.HIToolbox
 @MainActor
 final class HotKeys {
     enum Action: UInt32 {
-        case allow = 1, deny, openTerminal
+        case allow = 1, deny, openTerminal, always
 
         var keyCode: Int {
             switch self {
             case .allow: return kVK_ANSI_Y
             case .deny: return kVK_ANSI_N
             case .openTerminal: return kVK_ANSI_T
+            case .always: return kVK_ANSI_A
             }
         }
     }
@@ -38,7 +40,7 @@ final class HotKeys {
     private func register() {
         installHandlerIfNeeded()
         let signature = OSType(0x4E49_534C) // "NISL"
-        for action in [Action.allow, .deny, .openTerminal] {
+        for action in [Action.allow, .deny, .openTerminal, .always] {
             var ref: EventHotKeyRef?
             let id = EventHotKeyID(signature: signature, id: action.rawValue)
             let status = RegisterEventHotKey(UInt32(action.keyCode), UInt32(controlKey | optionKey), id,

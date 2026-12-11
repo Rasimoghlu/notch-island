@@ -77,7 +77,40 @@ struct NeedsYouContent: View {
                 }
                 PillButton(title: "Open terminal", shortcut: keys ? "⌃⌥T" : nil) { model.openTerminal(for: alert) }
             }
+            if let always = alert.alwaysAllow, alert.requestId != nil {
+                AlwaysAllowButton(label: always, shortcut: model.settings.shortcutsEnabled ? "⌃⌥A" : nil) { model.answer(alert, allow: true, always: true) }
+            }
         }
+    }
+}
+
+/// Claude Code's "Yes, and don't ask again": allows and saves the rule it suggested. Quieter
+/// than Allow, since it lasts.
+struct AlwaysAllowButton: View {
+    let label: String
+    var shortcut: String?
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.seal").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.amber)
+                Text(label).font(.ui(12.5, .medium)).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 6)
+                if let shortcut { Text(shortcut).font(.ui(11)).opacity(0.55) }
+            }
+            .foregroundStyle(Theme.text)
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(hovered ? Theme.control : Theme.control.opacity(0.5),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .onHover { hovered = $0 }
+        .help("\(label). Saves the rule Claude Code suggested, like \"don't ask again\" in the terminal.")
     }
 }
 

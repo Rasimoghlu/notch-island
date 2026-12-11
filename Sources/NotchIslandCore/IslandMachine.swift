@@ -33,6 +33,8 @@ public struct IslandAlert: Equatable, Identifiable, Sendable {
     public var questions: [ClaudeQuestion]?
     /// When the blocking hook gives up and the terminal shows its own prompt.
     public var deadline: Date?
+    /// Label of Claude Code's "don't ask again" choice for this permission, when it offers one.
+    public var alwaysAllow: String?
 
     public init(id: String, kind: AlertKind, title: String, subtitle: String, detail: String? = nil,
                 sessionId: String? = nil, requestId: String? = nil, cwd: String? = nil,

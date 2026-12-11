@@ -383,6 +383,7 @@ final class AppModel: ObservableObject {
         switch action {
         case .allow: if alert.questions == nil { answer(alert, allow: true) }
         case .deny: if alert.questions == nil { answer(alert, allow: false) }
+        case .always: if alert.questions == nil, alert.alwaysAllow != nil { answer(alert, allow: true, always: true) }
         case .openTerminal: openTerminal(for: alert)
         }
     }
@@ -688,6 +689,7 @@ final class AppModel: ObservableObject {
                 alert.detail = nil
             }
             alert.deadline = deadline
+            alert.alwaysAllow = e.alwaysAllow
             send(.alert(alert))
             // The hook says when it stops waiting. If it was killed before saying so, the
             // card must not stay up asking for an answer nobody reads.
@@ -735,10 +737,10 @@ final class AppModel: ObservableObject {
 
     // MARK: - Alert actions
 
-    func answer(_ alert: IslandAlert, allow: Bool) {
+    func answer(_ alert: IslandAlert, allow: Bool, always: Bool = false) {
         guard let rid = alert.requestId else { return }
         if !isDemo {
-            let response = PermissionResponse(decision: allow ? .allow : .deny)
+            let response = PermissionResponse(decision: always ? .always : allow ? .allow : .deny)
             if let data = try? JSONEncoder().encode(response) {
                 try? AtomicFile.write(data, to: PermissionResponse.url(for: rid))
             }
@@ -950,8 +952,10 @@ extension AppModel {
             send(.setPinned(true))
             if name == "overview" { demoWaiting = ["c"] }
         case "needs":
-            send(.alert(IslandAlert(id: "p", kind: .needsYou, title: "Claude needs permission", subtitle: "ade-backend",
-                                    detail: "docker compose down -v", sessionId: "b", requestId: "r")))
+            var p = IslandAlert(id: "p", kind: .needsYou, title: "Claude needs permission", subtitle: "ade-backend",
+                                detail: "docker compose down -v", sessionId: "b", requestId: "r")
+            p.alwaysAllow = "Always allow docker compose commands in ade-backend"
+            send(.alert(p))
         case "question":
             var q = IslandAlert(id: "q", kind: .needsYou, title: "Claude is asking", subtitle: "ade-backend",
                                 sessionId: "b", requestId: "rq")
