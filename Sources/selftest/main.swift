@@ -342,6 +342,29 @@ do {
     try? FileManager.default.removeItem(at: dir)
 }
 
+// MARK: Always allow ("don't ask again")
+do {
+    let bash: [String: Any] = ["type": "addRules", "rules": [["toolName": "Bash", "ruleContent": "npm test:*"]],
+                               "behavior": "allow", "destination": "localSettings"]
+    check(AlwaysAllow.label([bash], cwd: "/x/api") == "Always allow npm test commands in api", "Bash prefix rule label")
+    let dirs: [String: Any] = ["type": "addDirectories", "directories": ["/x/shared"], "destination": "session"]
+    let mode: [String: Any] = ["type": "setMode", "mode": "acceptEdits", "destination": "session"]
+    check(AlwaysAllow.label([dirs, mode], cwd: "/x/api") == "Always allow access to shared, all edits this session", "directories + edits for the session")
+    check(AlwaysAllow.label([mode], cwd: nil) == "Allow all edits this session", "accept edits alone")
+    let web: [String: Any] = ["type": "addRules", "rules": [["toolName": "WebFetch", "ruleContent": "domain:docs.swift.org"]],
+                              "behavior": "allow", "destination": "userSettings"]
+    check(AlwaysAllow.label([web], cwd: "/x/api") == "Always allow fetches from docs.swift.org in every project", "domain rule, user settings")
+    check(AlwaysAllow.label([["type": "somethingNew"]], cwd: "/x/api") == "Always allow this in api", "unknown suggestion still offered, plainly")
+    check(AlwaysAllow.label([], cwd: "/x/api") == nil, "no suggestions, no button")
+    check(AlwaysAllow.suggestions(hookInput: ["permission_suggestions": [bash], "suppress_always_allow_rule": true]).isEmpty,
+          "Claude Code says not to offer a lasting rule")
+    check(AlwaysAllow.suggestions(hookInput: ["permission_suggestions": [bash]]).count == 1, "suggestions passed through")
+    let ev = AgentEvent(source: "claude", kind: .permission, requestId: "r", alwaysAllow: "Don't ask again")
+    check(AgentEvent.decode(try! AgentEvent.encoder.encode(ev))?.alwaysAllow == "Don't ask again", "label travels in the event")
+    let resp = try! JSONEncoder().encode(PermissionResponse(decision: .always))
+    check((try? JSONDecoder().decode(PermissionResponse.self, from: resp))?.decision == .always, "always decision round-trips")
+}
+
 // MARK: Formatting
 
 check(Fmt.clock(134) == "2:14" && Fmt.clock(38) == "38s", "clock format")

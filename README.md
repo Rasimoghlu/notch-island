@@ -25,7 +25,7 @@ does not block it (see "Sharing" below).
 | idle | Looks exactly like the hardware notch (a small black pill on Macs without one) |
 | working | Notch widens a little: pulsing amber dot on the left, percent on the right, and the 5-hour usage fills along the island's edge (down the left side, across the bottom, up the right; red above 90%) |
 | expanded | Hover ~90 ms: drops into an 820 pt panel with **Overview / Settings** |
-| needs you | Opens by itself with an amber glow: **Allow / Deny / Open terminal** |
+| needs you | Opens by itself with an amber glow: **Allow / Deny / Open terminal**, and **Always allow** when Claude Code offers "don't ask again" |
 | done / failed | Green check or red x with a short bounce; closes after 4 s unless hovered |
 
 ### Things this island does differently
@@ -109,8 +109,8 @@ quiet session only when its transcript changes.
 - **Hidden from screen sharing.** The panel is excluded from screenshots, recordings and
   screen sharing (`NSWindow.sharingType = .none`). Some ScreenCaptureKit-based apps on newer
   macOS may still capture it.
-- **Keyboard:** while a permission request is showing, ⌃⌥Y allows, ⌃⌥N denies, ⌃⌥T opens the
-  terminal. The keys are registered only during that time (Carbon hot keys, no Accessibility
+- **Keyboard:** while a permission request is showing, ⌃⌥Y allows, ⌃⌥A always allows, ⌃⌥N
+  denies, ⌃⌥T opens the terminal. The keys are registered only during that time (Carbon hot keys, no Accessibility
   permission needed), so they never shadow other apps.
 
 macOS has no public API to read Focus / Do Not Disturb, so the app does not follow it. Use mute.
@@ -237,6 +237,14 @@ A `Notification` hook can only report; it cannot answer. Allow/Deny therefore us
 
 Deny sends Claude the message "Denied from Notch Island."
 
+**Always allow** is Claude Code's own "Yes, and don't ask again" choice. The hook receives it as
+`permission_suggestions` (for example a `Bash` rule `npm test:*` saved to the project's local
+settings) and, when you pick it, sends those same suggestions back as
+`decision.updatedPermissions`, so Claude Code saves the rule exactly as its terminal dialog would.
+The button names what it allows and where ("Always allow npm test commands in api", "… this
+session", "… in every project"). It only appears when Claude Code offers the choice; when Claude
+Code says no lasting rule may be offered (`suppress_always_allow_rule`), it stays hidden.
+
 ### Answering Claude's questions
 
 When Claude asks something (`AskUserQuestion`), the same `PermissionRequest` hook fires. The
@@ -260,6 +268,7 @@ Sources/NotchIslandCore/      pure logic, Foundation only
   LiveActivity.swift          transcript tail → current step, recent steps, subagents
   ClaudeLogScanner.swift      incremental jsonl token reader
   AnswerWatch.swift           permission hook: was the request answered in the terminal?
+  AlwaysAllow.swift           "don't ask again" suggestions → button label
   Sessions.swift              ~/.claude/sessions, turn summary
   AgentEvent.swift, Paths.swift, Fmt.swift
 Sources/NotchIsland/          the app (AppKit + SwiftUI)

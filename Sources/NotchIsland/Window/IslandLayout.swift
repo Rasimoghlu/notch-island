@@ -88,8 +88,10 @@ enum IslandLayout {
             if let qs = s.needsYou?.questions, !qs.isEmpty {
                 return Spec(size: CGSize(width: questionWidth, height: n.height + questionHeight(qs)), bottomRadius: 28, topRadius: 10)
             }
-            if s.needsYou != nil {
-                return Spec(size: CGSize(width: 470, height: n.height + 128), bottomRadius: 28, topRadius: 10)
+            if let alert = s.needsYou {
+                // One more row for "don't ask again" when Claude Code offers it.
+                let always: CGFloat = alert.alwaysAllow != nil && alert.requestId != nil ? 42 : 0
+                return Spec(size: CGSize(width: 470, height: n.height + 128 + always), bottomRadius: 28, topRadius: 10)
             }
             let rows = CGFloat(max(1, s.visibleAlerts.count))
             return Spec(size: CGSize(width: 420, height: n.height + 16 + rows * 52), bottomRadius: 26, topRadius: 10)

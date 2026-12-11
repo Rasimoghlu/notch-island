@@ -37,9 +37,11 @@ enum Snapshot {
                     model.send(.alert(IslandAlert(id: "d", kind: .done, title: "Claude finished",
                                                   subtitle: "ade-backend · 6 files changed · 4 min")))
                 case "needs":
-                    model.send(.alert(IslandAlert(id: "p", kind: .needsYou, title: "Claude needs permission",
-                                                  subtitle: "ade-backend", detail: "docker compose down -v",
-                                                  sessionId: "b", requestId: "r")))
+                    var p = IslandAlert(id: "p", kind: .needsYou, title: "Claude needs permission",
+                                        subtitle: "ade-backend", detail: "docker compose down -v",
+                                        sessionId: "b", requestId: "r")
+                    p.alwaysAllow = "Always allow docker compose commands in ade-backend"
+                    model.send(.alert(p))
                 default: break
                 }
             }

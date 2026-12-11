@@ -41,13 +41,15 @@ public struct AgentEvent: Codable, Equatable, Identifiable, Sendable {
     public var questions: [ClaudeQuestion]?
     /// Epoch seconds when the blocking hook stops waiting and hands over to the terminal.
     public var deadline: Double?
+    /// Label of the "don't ask again" choice, when Claude Code offers one (permission events).
+    public var alwaysAllow: String?
 
     public init(id: String = AgentEvent.newID(), ts: Double = Date().timeIntervalSince1970,
                 source: String, kind: Kind, sessionId: String? = nil, cwd: String? = nil,
                 title: String? = nil, message: String? = nil, command: String? = nil, tool: String? = nil,
                 durationMs: Int? = nil, filesChanged: Int? = nil,
                 requestId: String? = nil, questions: [ClaudeQuestion]? = nil,
-                deadline: Double? = nil) {
+                deadline: Double? = nil, alwaysAllow: String? = nil) {
         self.v = 1
         self.id = id
         self.ts = ts
@@ -64,6 +66,7 @@ public struct AgentEvent: Codable, Equatable, Identifiable, Sendable {
         self.requestId = requestId
         self.questions = questions
         self.deadline = deadline
+        self.alwaysAllow = alwaysAllow
     }
 
     public var date: Date { Date(timeIntervalSince1970: ts) }
@@ -104,7 +107,8 @@ public enum EventWriter {
 /// The app's answer to a blocking permission request.
 public struct PermissionResponse: Codable, Equatable, Sendable {
     /// `terminal`: stop waiting and let Claude Code show its own prompt right away.
-    public enum Decision: String, Codable, Sendable { case allow, deny, terminal }
+    /// `always`: allow, and save the rule Claude Code suggested ("don't ask again").
+    public enum Decision: String, Codable, Sendable { case allow, deny, terminal, always }
     public var decision: Decision
     /// AskUserQuestion answers: question text → chosen label(s).
     public var answers: [String: String]?

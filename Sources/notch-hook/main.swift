@@ -119,6 +119,8 @@ func permissionRequest(_ json: [String: Any], sid: String?, cwd: String?) {
     // questions and their options; the answer goes back as `answers` in the tool input.
     let questions = tool == "AskUserQuestion" ? ClaudeQuestion.parse(toolInput: input) : []
     let asking = !questions.isEmpty
+    // "Yes, and don't ask again": offered only when Claude Code itself offers it.
+    let always = asking ? [] : AlwaysAllow.suggestions(hookInput: json)
     // Reading questions takes longer than Allow/Deny. Both stay under the hook's 30 s limit.
     let timeout = asking
         ? Double(env["NOTCH_ISLAND_QUESTION_TIMEOUT"] ?? "") ?? 27
@@ -132,7 +134,8 @@ func permissionRequest(_ json: [String: Any], sid: String?, cwd: String?) {
     } else {
         emit(AgentEvent(source: "claude", kind: .permission, sessionId: sid, cwd: cwd,
                         title: "Claude needs permission", message: tool, command: describeTool(tool, input),
-                        tool: tool, requestId: requestId, deadline: deadline.timeIntervalSince1970))
+                        tool: tool, requestId: requestId, deadline: deadline.timeIntervalSince1970,
+                        alwaysAllow: AlwaysAllow.label(always, cwd: cwd)))
     }
 
     let resolver = Resolver(sid: sid, cwd: cwd, requestId: requestId)
@@ -158,6 +161,11 @@ func permissionRequest(_ json: [String: Any], sid: String?, cwd: String?) {
                 if asking, let answers = response.answers, !answers.isEmpty {
                     decision["updatedInput"] = ClaudeQuestion.answeredInput(input, answers: answers)
                 }
+                printJSON(["hookSpecificOutput": ["hookEventName": "PermissionRequest", "decision": decision]])
+            case .always:
+                // Claude Code's own suggestions, sent back as they came: it saves the rule.
+                var decision: [String: Any] = ["behavior": "allow"]
+                if !always.isEmpty { decision["updatedPermissions"] = always }
                 printJSON(["hookSpecificOutput": ["hookEventName": "PermissionRequest", "decision": decision]])
             case .deny:
                 printJSON(["hookSpecificOutput": ["hookEventName": "PermissionRequest",
