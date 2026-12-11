@@ -1,5 +1,5 @@
 #!/bin/bash
-# Removes everything install.sh added. Shows diffs and asks first.
+# Removes everything install.sh added (and the old zsh hook). Shows diffs and asks first.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HOME/.notch-island"
@@ -27,6 +27,8 @@ if [[ -f "$ZSHRC" ]] && grep -q "notch-island.zsh" "$ZSHRC"; then
   if confirm "Apply to $ZSHRC?"; then
     cp "$ZSHRC" "$ZSHRC.notch-island-backup-$STAMP"
     cp "$TMP/zshrc" "$ZSHRC"
+    rm -f "$ROOT/notch-island.zsh"
+    rm -rf "$ROOT/shell"
   fi
 fi
 echo "Done. ~/.notch-island was left in place; delete it yourself if you like."

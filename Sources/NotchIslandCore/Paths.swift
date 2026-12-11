@@ -12,8 +12,6 @@ public enum NIPaths {
     public static var responses: URL { root.appendingPathComponent("responses", isDirectory: true) }
     /// Rate-limit snapshots written by the status-line command.
     public static var usage: URL { root.appendingPathComponent("usage", isDirectory: true) }
-    /// One file per interactive zsh with the command that is currently running.
-    public static var shell: URL { root.appendingPathComponent("shell", isDirectory: true) }
     public static var bin: URL { root.appendingPathComponent("bin", isDirectory: true) }
     public static var pidFile: URL { root.appendingPathComponent("app.pid") }
     public static var claudeUsageFile: URL { usage.appendingPathComponent("claude.json") }
@@ -30,7 +28,7 @@ public enum NIPaths {
 
     public static func ensureDirectories() {
         let fm = FileManager.default
-        for dir in [root, events, responses, usage, shell, bin] {
+        for dir in [root, events, responses, usage, bin] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }

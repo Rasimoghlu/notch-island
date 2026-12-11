@@ -65,13 +65,6 @@ struct UsageCard: View {
             .lineLimit(1)
             .padding(.top, 6)
 
-            if let five, let reset = five.resetsAt {
-                UsageSparkline(samples: model.history, resetsAt: reset, now: now, current: five.usedPercent)
-                    .frame(height: 30)
-                    .padding(.top, 8)
-                    .help("This 5-hour window so far. Dashed line: even pace.")
-            }
-
             Rectangle().fill(Theme.hairline).frame(height: 1).padding(.vertical, 12)
 
             miniRow("Weekly", week, color: Theme.weekly)

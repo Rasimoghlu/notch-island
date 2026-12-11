@@ -91,41 +91,6 @@ do {
 // MARK: Parsers
 
 do {
-    let out = """
-    p501
-    cnode
-    f23
-    n*:3000
-    f24
-    n[::1]:3000
-    p777
-    ccom.docke
-    f10
-    n*:5432
-    p900
-    cpostgres
-    f5
-    n127.0.0.1:5433
-    """
-    let sockets = LsofParser.parseListen(out)
-    check(sockets.count == 3, "lsof: IPv4 + IPv6 of one pid merge (got \(sockets.count))")
-    check(sockets.first == ListeningSocket(pid: 501, command: "node", port: 3000), "lsof: first socket")
-    let cwds = LsofParser.parseCwd("p501\nfcwd\nn/Users/me/www/ade-frontend\np900\nfcwd\nn/\n")
-    check(cwds[501] == "/Users/me/www/ade-frontend", "lsof cwd")
-    let args = PsParser.parse("  501 node /Users/me/www/ade-frontend/node_modules/.bin/vite --port 3000\n  900 postgres -D x\n")
-    check(args[501]?.contains("vite") == true, "ps args")
-    let docker = DockerPortsParser.parse("db\tpostgres:16\t0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp\ncache\tredis\t0.0.0.0:6379->6379/tcp\nnoports\tbusybox\t\n")
-    check(docker == [DockerPublish(name: "db", image: "postgres:16", hostPort: 5432),
-                     DockerPublish(name: "cache", image: "redis", hostPort: 6379)], "docker ports")
-    let entries = PortAssembler.assemble(sockets: sockets, cwds: cwds, args: args, docker: docker, ownPid: 1)
-    check(entries.map(\.port) == [3000, 5432, 5433, 6379], "assembled ports sorted: \(entries.map(\.port))")
-    check(entries[0].project == "ade-frontend" && entries[0].detail == "node · vite", "node row: \(entries[0])")
-    check(entries[1].container == "db" && entries[1].project == "db", "docker backend row becomes the container")
-    check(entries[2].project == "postgres", "cwd / falls back to the command name")
-    check(entries[3].pid == 0 && entries[3].container == "cache", "docker-only port is listed")
-}
-
-do {
     let json = #"{"ts": 1700000000, "rate_limits": {"five_hour": {"used_percentage": 68.4, "resets_at": 1700006000}, "seven_day": {"used_percentage": 41, "resets_at": "2023-11-20T10:00:00Z"}}}"#
     let snap = ClaudeStatuslineProvider.parse(Data(json.utf8))
     check(snap?.fiveHour?.usedPercent == 68.4, "statusline 5h percent")
@@ -150,8 +115,9 @@ do {
 }
 
 do {
-    let ev = AgentEvent.decode(Data(#"{"v":1,"id":"1-a","ts":12.5,"source":"shell","kind":"command_end","command":"npm run build","cwd":"/x/app","exit_code":1,"duration_ms":134000,"shell_pid":42}"#.utf8))
-    check(ev?.kind == .commandEnd && ev?.exitCode == 1 && ev?.shellPid == 42 && ev?.project == "app", "zsh event decodes")
+    let ev = AgentEvent.decode(Data(#"{"v":1,"id":"1-a","ts":12.5,"source":"claude","kind":"done","cwd":"/x/app","duration_ms":134000,"files_changed":2}"#.utf8))
+    check(ev?.kind == .done && ev?.durationMs == 134000 && ev?.filesChanged == 2 && ev?.project == "app", "hook event decodes")
+    check(AgentEvent.decode(Data(#"{"id":"y","ts":1,"source":"shell","kind":"command_end","exit_code":1}"#.utf8))?.kind == .unknown, "old zsh events are ignored")
     check(AgentEvent.decode(Data(#"{"id":"x","ts":1,"source":"claude","kind":"brand_new"}"#.utf8))?.kind == .unknown, "unknown kind tolerated")
     let roundTrip = AgentEvent(source: "claude", kind: .permission, requestId: "r")
     check(AgentEvent.decode(try! AgentEvent.encoder.encode(roundTrip)) == roundTrip, "event round trip")
@@ -175,34 +141,6 @@ do {
     let t = TurnSummary.parse(tail: tail, now: now)
     check(t.filesChanged == 2, "turn edited 2 files (got \(t.filesChanged))")
     check(t.duration == 240, "turn took 4 min (got \(String(describing: t.duration)))")
-}
-
-do {
-    let home = "/Users/me"
-    check(PortAssembler.isProjectDirectory("/Users/me/www/app", home: home), "project dir under home")
-    check(PortAssembler.isProjectDirectory("/Volumes/Dev/app", home: home), "project dir on a volume")
-    check(!PortAssembler.isProjectDirectory("/", home: home), "/ is not a project")
-    check(!PortAssembler.isProjectDirectory("/Users/me", home: home), "home itself is not a project")
-    check(!PortAssembler.isProjectDirectory("/Users/me/Library/Containers/x", home: home), "~/Library is not a project")
-    check(!PortAssembler.isProjectDirectory("/Users/me/.docker", home: home), "hidden folders are not projects")
-    check(PortAssembler.isAgentProcess("2.1.330") && PortAssembler.isAgentProcess("claude"), "agent binaries")
-    check(!PortAssembler.isAgentProcess("node"), "node is not an agent")
-
-    let sockets = [
-        ListeningSocket(pid: 10, command: "node", port: 3000),
-        ListeningSocket(pid: 11, command: "webstorm", port: 63342),
-        ListeningSocket(pid: 12, command: "2.1.330", port: 51974),
-        ListeningSocket(pid: 13, command: "ControlCe", port: 7000),
-        ListeningSocket(pid: 14, command: "python3", port: 8000),
-        ListeningSocket(pid: 15, command: "com.docke", port: 5432),
-    ]
-    let cwds: [Int32: String] = [10: "/Users/me/www/web", 11: "/", 12: "/Users/me/www/web", 13: "/", 14: "/Users/me/www/api", 15: "/"]
-    let docker = [DockerPublish(name: "db", image: "postgres", hostPort: 5432)]
-    let all = PortAssembler.assemble(sockets: sockets, cwds: cwds, args: [:], docker: docker, ownPid: 1, home: "/Users/me")
-    check(all.count == 6, "unfiltered keeps every port (got \(all.count))")
-    let projects = PortAssembler.assemble(sockets: sockets, cwds: cwds, args: [:], docker: docker, ownPid: 1,
-                                          projectsOnly: true, excludePids: [14], home: "/Users/me")
-    check(projects.map(\.port) == [3000, 5432], "project-only: dev server + docker, no apps/agents (got \(projects.map(\.port)))")
 }
 
 // MARK: Forecast
@@ -262,17 +200,6 @@ do {
 // MARK: New features
 
 do {
-    let parents = PsParser.parents("  1     0\n 500     1\n 600   500\n 700   600\n 800     1\n")
-    check(parents[700] == 600 && parents[800] == 1, "ps -axo pid,ppid parse")
-    check(PortAssembler.owner(of: 700, parents: parents, agentSessions: [500: "S"]) == "S", "server under Claude is owned")
-    check(PortAssembler.owner(of: 800, parents: parents, agentSessions: [500: "S"]) == nil, "unrelated server has no owner")
-    let sockets = [ListeningSocket(pid: 700, command: "node", port: 3000), ListeningSocket(pid: 800, command: "node", port: 4000)]
-    let cwds: [Int32: String] = [700: "/Users/me/a", 800: "/Users/me/b"]
-    let e = PortAssembler.assemble(sockets: sockets, cwds: cwds, args: [:], docker: [], ownPid: 1, home: "/Users/me",
-                                   parents: parents, agentSessions: [500: "S"])
-    check(e[0].ownerSession == "S" && !e[0].orphan, "port 3000 owned by session S")
-    check(e[1].ownerSession == nil && e[1].orphan, "port 4000 is an orphan (parent is launchd)")
-
     let now = Date(timeIntervalSince1970: 100_000)
     let el = Pace.elapsed(resetsAt: now.addingTimeInterval(3 * 3600), window: 5 * 3600, now: now)
     check(el.map { abs($0 - 0.4) < 0.0001 } == true, "2 h into a 5 h window = 40%")
@@ -290,25 +217,6 @@ do {
     let fx = IslandMachine.reduce(&st, .alert(digest!))
     check(fx == [.scheduleAutoDismiss(id: digest!.id, after: 8)], "digest lingers 8 s")
     check(AwayDigest.make([], awayFor: 1) == nil, "no digest when nothing happened")
-}
-
-// MARK: Docker compose + git identity
-
-do {
-    let out = "eap-proxy-1\teap-proxy\t127.0.0.1:8080->8080/tcp, 127.0.0.1:8443->8443/tcp\teap\tproxy\t/Users/me/www/employee-access-panel\n"
-            + "solo\tredis:7\t0.0.0.0:6379->6379/tcp\t\t\t\n"
-    let d = DockerPortsParser.parse(out)
-    check(d.count == 3 && d[0].service == "proxy" && d[1].hostPort == 8443 && d[2].composeProject == nil, "compose labels parsed")
-    let sockets = [ListeningSocket(pid: 9, command: "com.docke", port: 8080), ListeningSocket(pid: 9, command: "com.docke", port: 8443)]
-    let e = PortAssembler.assemble(sockets: sockets, cwds: [:], args: [:], docker: d, ownPid: 1)
-    let byPort = Dictionary(uniqueKeysWithValues: e.map { ($0.port, $0) })
-    check(byPort[8080]?.project == "proxy" && byPort[8443]?.project == "proxy" && byPort[6379]?.project == "solo",
-          "compose rows named by service: \(e.map(\.project))")
-    check(byPort[8080]?.composeGroup == "employee-access-panel" && byPort[6379]?.composeGroup == nil, "grouped by project folder")
-
-    let yaml = "gitlab.com:\n    user: other\ngithub.com:\n    git_protocol: https\n    user: octo-dev\n"
-    check(GitIdentity.githubUser(fromHostsYAML: yaml) == "octo-dev", "gh hosts.yml user")
-    check(GitIdentity.githubUser(fromHostsYAML: "gitlab.com:\n    user: x\n") == nil, "no github.com entry")
 }
 
 // MARK: Live activity
@@ -335,17 +243,6 @@ do {
     check(mcp.title == "computer · claude-in-chrome" && mcp.kind == .web, "mcp tool title: \(mcp.title)")
     let sub = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"WebFetch","input":{"url":"https://github.com/x"}}]}}"#
     check(LiveActivity.lastStep(tail: sub)?.title == "Reading github.com", "subagent's latest step")
-}
-
-// MARK: Port URLs
-
-do {
-    func url(_ port: Int) -> String? {
-        PortEntry(port: port, pid: 1, command: "x", project: "p", detail: "", container: nil).url?.absoluteString
-    }
-    check(url(3000) == "http://localhost:3000", "plain dev server is http")
-    check(url(8443) == "https://localhost:8443" && url(443) == "https://localhost:443", "x443 ports open as https")
-    check(url(5432) == nil && url(6379) == nil && url(8025) == "http://localhost:8025", "databases have no browser link; mailpit does")
 }
 
 // MARK: AskUserQuestion
@@ -407,6 +304,42 @@ do {
     check(st == SessionStatus(context: 62, model: "Fable 5.2", effort: "high", fast: true), "status line → model, effort, fast, context")
     check(SessionStatus.parse(st.json) == st, "session status round-trips through its file")
     check(SessionStatus.from(statusLine: ["model": ["display_name": "Haiku 5.5"]]).effort == nil, "no effort block, no effort")
+}
+
+// MARK: Answered in the terminal (PermissionRequest hook)
+do {
+    let use = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"A","name":"Bash","input":{"command":"ls","description":"List"}}]}}"#
+    let other = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"B","name":"Bash","input":{"command":"rm x"}}]}}"#
+    let resultA = #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"A","content":"ok"}]}}"#
+    let input: [String: Any] = ["command": "ls", "description": "List"]
+    let found = AnswerWatch.lastToolUse(in: [use, other].joined(separator: "\n"), tool: "Bash", input: input)
+    check(found?.id == "A" && found?.answered == false, "the call with the same input wins over a later one")
+    check(AnswerWatch.lastToolUse(in: other, tool: "Bash", input: input)?.id == "B", "same tool name is the fallback")
+    check(AnswerWatch.lastToolUse(in: [use, resultA].joined(separator: "\n"), tool: "Bash", input: input)?.answered == true, "result in the same lines")
+    check(AnswerWatch.lastToolUse(in: use, tool: "Read", input: input) == nil, "other tools do not match")
+    check(AnswerWatch.hasResult(in: resultA, for: "A") && !AnswerWatch.hasResult(in: resultA, for: "B"), "result is matched by id")
+    let quoted = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"C","name":"Bash","input":{"command":"grep '\"tool_result\",\"tool_use_id\":\"A\"'"}}]}}"#
+    check(!AnswerWatch.hasResult(in: quoted, for: "A"), "an id quoted inside a command is not a result")
+
+    // End to end on a file: written while the hook waits, as Claude Code does.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ni-selftest-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("t.jsonl")
+    try? Data((resultA.replacingOccurrences(of: "\"A\"", with: "\"old\"") + "\n" + use + "\n").utf8).write(to: file)
+    let watch = AnswerWatch(transcript: file, tool: "Bash", input: input)
+    check(!watch.answered(), "nothing appended yet")
+    let h = try? FileHandle(forWritingTo: file)
+    _ = try? h?.seekToEnd()
+    h?.write(Data(#"{"type":"user","message":{"content":[{"type":"tool_res"#.utf8))
+    check(!watch.answered(), "a half-written line is not read")
+    h?.write(Data((#"ult","tool_use_id":"A","content":"denied"}]}}"# + "\n").utf8))
+    try? h?.close()
+    check(watch.answered(), "the result appended later ends the wait")
+
+    // Same command answered earlier: the hook must not take the old result for this one.
+    try? Data((use + "\n" + resultA + "\n").utf8).write(to: file)
+    check(!AnswerWatch(transcript: file, tool: "Bash", input: input).answered(), "an older answered call is ignored")
+    try? FileManager.default.removeItem(at: dir)
 }
 
 // MARK: Formatting

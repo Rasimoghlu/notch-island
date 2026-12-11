@@ -22,7 +22,7 @@ enum Theme {
     static let codeBg = Color(hex: 0x1c1c1f)
     /// How solid the open island's frosted body is (1 = opaque black, 0 = blur only).
     /// The notch row is always solid so it merges with the hardware notch.
-    static let islandOpacity: Double = 0.32
+    static let islandOpacity: Double = 0.2
     /// Points below the notch row over which the black fades into the frosted body.
     static let islandFade: CGFloat = 28
     /// Dividers inside the island.
